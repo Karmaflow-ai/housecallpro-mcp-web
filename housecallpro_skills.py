@@ -25,12 +25,17 @@ class ServiceIntakeSkills(Extension):
         resources = []
         frontmatter = None
         manifest = []
-        for relative_path in ("SKILL.md", "references/tenant-policy.md"):
+        files = {
+            "SKILL.md": "text/markdown",
+            "references/tenant-policy.md": "text/markdown",
+            "scripts/match_service_address.py": "text/x-python",
+        }
+        for relative_path, mime_type in files.items():
             content = (SKILL_ROOT / relative_path).read_bytes()
             uri = f"skill://{SKILL_NAME}/{relative_path}"
             text = content.decode("utf-8")
             resources.append(ResourceBinding(TextResource(
-                uri=uri, name=relative_path, mime_type="text/markdown", text=text,
+                uri=uri, name=relative_path, mime_type=mime_type, text=text,
             )))
             if uri == SKILL_URI:
                 _, header, _ = text.split("---\n", 2)

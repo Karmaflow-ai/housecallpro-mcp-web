@@ -54,6 +54,10 @@ class SkillsTest(unittest.TestCase):
             entry, = request("skills/list").json()["result"]["skills"]
             self.assertEqual(entry, request("skills/get", {"uri": SKILL_URI}).json()["result"]["skill"])
             self.assertEqual(request("skills/get", {"uri": "skill://unknown/SKILL.md"}).json()["error"]["code"], -32602)
+            self.assertIn(
+                SKILL_URI.replace("SKILL.md", "scripts/match_service_address.py"),
+                {resource["uri"] for resource in entry["resources"]},
+            )
             for resource in entry["resources"]:
                 uri = resource["uri"]
                 content, = request("resources/read", {"uri": uri}).json()["result"]["contents"]
