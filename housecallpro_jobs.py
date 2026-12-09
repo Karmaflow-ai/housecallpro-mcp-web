@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any, List
 import httpx
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 # Load environment variables
 load_dotenv()
@@ -208,9 +209,17 @@ async def get_job_by_id(job_id: str) -> str:
     """
     try:
         result = await make_api_request("GET", f"/jobs/{job_id}")
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return json.dumps({"error": f"Error getting job {job_id}: {str(e)}"}, indent=2)
+    except RuntimeError as exc:
+        upstream_error = exc.__cause__
+        if not isinstance(upstream_error, httpx.HTTPStatusError):
+            raise
+        status = upstream_error.response.status_code
+        if status == 404:
+            raise ToolError(f"Housecall Pro job not found (HTTP 404): {job_id}") from exc
+        raise ToolError(f"Housecall Pro job lookup failed (HTTP {status}): {job_id}") from exc
+    except httpx.RequestError as exc:
+        raise ToolError("Could not reach Housecall Pro during the job lookup.") from exc
+    return json.dumps(result, indent=2)
 
 
 @mcp.tool()
