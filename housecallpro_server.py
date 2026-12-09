@@ -12,10 +12,11 @@ from typing import OrderedDict as OrderedDictType
 from dotenv import load_dotenv
 
 from mcp.server.auth.settings import AuthSettings
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from housecallpro_auth import PassthroughTokenVerifier, configure_auth
-from housecallpro_registry import register_modules
+from housecallpro_registry import register_modules, unwrap_tool_arguments
+from housecallpro_skills import ServiceIntakeSkills
 
 # Ensure environment variables from .env are available when running locally
 load_dotenv()
@@ -140,24 +141,20 @@ def _normalize_mount_path(raw_path: str | None) -> str:
     return path
 
 def build_server(
-    host: str,
-    port: int,
     log_level: str,
     *,
     auth_settings: AuthSettings | None,
     token_verifier: PassthroughTokenVerifier | None,
-) -> FastMCP:
-    server = FastMCP(
+) -> MCPServer:
+    server = MCPServer(
         "Housecall Pro",
         instructions=INSTRUCTIONS,
-        host=host,
-        port=port,
         log_level=log_level,
         warn_on_duplicate_tools=False,
         auth=auth_settings,
         token_verifier=token_verifier,
-        stateless_http=True,
-        json_response=True,
+        extensions=[ServiceIntakeSkills()],
+        middleware=[unwrap_tool_arguments],
     )
 
     total_tools = register_modules(server, DEFAULT_MODULES)
@@ -186,25 +183,25 @@ def main() -> None:
             issuer_url=args.auth_issuer_url,
             resource_server_url=args.auth_resource_url,
             required_scopes=required_scopes,
+            validate_token_resource=False,
         )
 
     server = build_server(
-        args.host,
-        args.port,
         args.log_level,
         auth_settings=auth_settings,
         token_verifier=token_verifier,
     )
 
     mount_path = _normalize_mount_path(args.mount_path)
-    server.settings.mount_path = mount_path
-    server.settings.streamable_http_path = mount_path
 
     transport = "streamable-http"
     if args.transport != transport:
         print(f"Overriding transport {args.transport!r} to {transport!r}")
 
-    server.run(transport=transport)
+    server.run(
+        transport, host=args.host, port=args.port, streamable_http_path=mount_path,
+        stateless_http=True, json_response=True,
+    )
 
 if __name__ == "__main__":
     main()

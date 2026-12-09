@@ -1,0 +1,64 @@
+import hashlib
+import unittest
+from unittest.mock import patch
+
+from mcp.server.auth.settings import AuthSettings
+from starlette.testclient import TestClient
+import yaml
+
+from housecallpro_auth import PassthroughTokenVerifier
+from housecallpro_server import build_server
+from housecallpro_skills import SKILL_URI
+
+
+class SkillsTest(unittest.TestCase):
+    def test_discovery_and_verified_resources_require_existing_auth(self):
+        with patch.dict("os.environ", {"HOUSECALL_PRO_API_KEY": "synthetic"}):
+            server = build_server(
+                "ERROR",
+                auth_settings=AuthSettings(
+                    issuer_url="https://issuer.example",
+                    resource_server_url="https://mcp.example",
+                    required_scopes=["housecallpro"],
+                    validate_token_resource=False,
+                ),
+                token_verifier=PassthroughTokenVerifier(),
+            )
+
+        app = server.streamable_http_app(host="0.0.0.0", stateless_http=True, json_response=True)
+        with TestClient(app) as client:
+            def request(method, params=None, *, authenticated=True):
+                headers = {
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": "2026-07-28",
+                    "Mcp-Method": method,
+                }
+                if params and "uri" in params:
+                    headers["Mcp-Name"] = params["uri"]
+                if authenticated:
+                    headers["Authorization"] = "Bearer synthetic-test-key"
+                return client.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": method,
+                    "params": {"_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                    }, **(params or {})},
+                })
+
+            self.assertEqual(request("skills/list", authenticated=False).status_code, 401)
+            capabilities = request("server/discover").json()["result"]["capabilities"]
+            self.assertIn("resources", capabilities)
+            self.assertIn("io.modelcontextprotocol/skills", capabilities["extensions"])
+            tools = request("tools/list").json()["result"]["tools"]
+            self.assertIn("jobs.get_job_by_id", {tool["name"] for tool in tools})
+            entry, = request("skills/list").json()["result"]["skills"]
+            self.assertEqual(entry, request("skills/get", {"uri": SKILL_URI}).json()["result"]["skill"])
+            self.assertEqual(request("skills/get", {"uri": "skill://unknown/SKILL.md"}).json()["error"]["code"], -32602)
+            for resource in entry["resources"]:
+                uri = resource["uri"]
+                content, = request("resources/read", {"uri": uri}).json()["result"]["contents"]
+                raw = content["text"].encode("utf-8")
+                self.assertEqual(resource["size"], len(raw))
+                self.assertEqual(resource["digest"], "sha256:" + hashlib.sha256(raw).hexdigest())
+                if uri == SKILL_URI:
+                    self.assertEqual(yaml.safe_load(content["text"].split("---\n", 2)[1]), entry["frontmatter"])

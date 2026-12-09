@@ -13,14 +13,14 @@ from typing import Optional, Dict, Any, List
 
 import httpx
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 # Load environment variables
 load_dotenv()
 
-# FastMCP server
-mcp = FastMCP("Housecall Pro Jobs")
+# MCPServer server
+mcp = MCPServer("Housecall Pro Jobs")
 
 # Configuration
 API_KEY = os.getenv("HOUSECALL_PRO_API_KEY")
