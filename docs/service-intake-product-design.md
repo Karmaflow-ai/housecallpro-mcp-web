@@ -26,7 +26,7 @@ A service inherits organization defaults for hours, language, notes, and communi
 | Tools | Housecall Pro supplies business records and writes. Google Maps or Places validates the physical location as a separate call. Use the configured authority for coverage, capacity, benefits, pricing, and dispatch evidence. |
 | Connector and host | Validate provider inputs, scope credentials, track side effects, and preserve evidence needed to reconcile outcomes. Tool descriptions and model instructions can guide actions. Enforcement that must survive parallel calls or model changes belongs in code. |
 
-The current package supports lookup, exact saved-property matching, job intake, scheduling, and notes where the provider connection permits them. The decision guide also describes how to recognize and route estimate, recurrence, entitlement, and dispatch cases. Those outcomes require the corresponding verified workspace tools. New multi-unit site creation needs a connector path that preserves the unit and verifies the returned service-address record.
+The current package supports lookup, unit-aware service-address creation and matching, job intake, scheduling, and notes where the provider connection permits them. The decision guide also describes how to recognize and route estimate, recurrence, entitlement, and dispatch cases. Those outcomes require the corresponding verified workspace tools. The [onboarding runbook](intake-onboarding.md) describes how to validate each connection and enable the connector's managed writes.
 
 ## Product priorities for scale
 

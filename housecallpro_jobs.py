@@ -17,6 +17,9 @@ from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from housecallpro_auth import require_api_key
+from housecallpro_write_journal import WriteRejected, guarded_write
+
 # Load environment variables
 load_dotenv()
 
@@ -144,10 +147,28 @@ async def _intake_request(method, endpoint, *, action, json_data=None, params=No
         status = upstream_error.response.status_code
         if is_write and (status >= 500 or status in (408, 409)):
             raise ToolError(f"{unknown} HTTP {status}.") from exc
-        raise ToolError(f"{action} rejected by Housecall Pro (HTTP {status}).") from exc
+        error = WriteRejected if is_write else ToolError
+        raise error(f"{action} rejected by Housecall Pro (HTTP {status}).") from exc
     except (httpx.RequestError, ValueError) as exc:
         message = unknown if is_write else f"{action} could not be verified in Housecall Pro."
         raise ToolError(message) from exc
+
+
+async def submit_intake_write(
+    method, endpoint, *, action, json_data, operation_id, capability, target_id=None
+):
+    async def lookup_company():
+        return await _intake_request("GET", "/company", action="Write company verification")
+
+    async def submit():
+        return await _intake_request(method, endpoint, action=action, json_data=json_data)
+
+    return await guarded_write(
+        operation_id, method, endpoint, json_data,
+        company_lookup=lookup_company, submit=submit, target_id=target_id,
+        credential=require_api_key() if os.getenv("HOUSECALLPRO_WRITE_CAPABILITIES_FILE") else None,
+        capability=capability,
+    )
 
 
 def _object_id(record: Any) -> str | None:
@@ -320,6 +341,7 @@ async def create_job(
     notes: Optional[str] = None,
     arrival_window: Optional[int] = None,
     work_status: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> str:
     """
     Create one job at a verified saved service address. Reconcile any uncertain
@@ -339,6 +361,7 @@ async def create_job(
         notes: Job note for the requested work. Housecall Pro controls visibility.
         arrival_window: Arrival window length in minutes when scheduling the job
         work_status: Legacy input. Omit it to let Housecall Pro derive the status.
+        operation_id: Stable host-supplied ID for this action when managed writes are enabled
     """
     if not customer_id.strip() or not address_id.strip():
         raise ToolError("A customer ID and a confirmed saved service address ID are required.")
@@ -377,7 +400,10 @@ async def create_job(
         if arrival_window is not None:
             data["schedule"]["arrival_window"] = arrival_window
 
-    result = await _intake_request("POST", "/jobs", action="Job creation", json_data=data)
+    result = await submit_intake_write(
+        "POST", "/jobs", action="Job creation", json_data=data, operation_id=operation_id,
+        capability="jobs.create_job",
+    )
     job_id = _object_id(result)
     if not job_id:
         raise ToolError("Job creation outcome unknown. Housecall Pro returned no job ID. Reconcile before retrying.")
@@ -587,6 +613,7 @@ async def update_job_schedule(
     arrival_window_in_minutes: Optional[int] = None,
     notify: bool = False,
     notify_pro: bool = False,
+    operation_id: Optional[str] = None,
 ) -> str:
     """
     Update the schedule for an existing job with at most one appointment.
@@ -599,6 +626,7 @@ async def update_job_schedule(
         arrival_window_in_minutes: Arrival window length in minutes
         notify: Ask Housecall Pro to notify the customer
         notify_pro: Ask Housecall Pro to notify the employee
+        operation_id: Stable host-supplied ID for this action when managed writes are enabled
     """
     check_time_range(scheduled_start, scheduled_end)
     if arrival_window_in_minutes is not None and arrival_window_in_minutes < 0:
@@ -611,7 +639,14 @@ async def update_job_schedule(
     schedule = job.get("schedule") or {}
     if not isinstance(schedule, dict):
         raise ToolError("Housecall Pro returned an invalid schedule. No schedule change was requested.")
-    appointments = job.get("appointments") or schedule.get("appointments") or []
+    appointments = job.get("appointments", schedule.get("appointments"))
+    if not isinstance(appointments, list):
+        expanded = await _intake_request(
+            "GET", f"/jobs/{job_id}/appointments", action="Job appointment lookup"
+        )
+        appointments = expanded.get("appointments") if isinstance(expanded, dict) else None
+        if not isinstance(appointments, list):
+            raise ToolError("Could not verify the job's appointments. No schedule change was requested.")
     if len(appointments) > 1:
         raise ToolError("This job has multiple appointments. Select the appointment and update it by ID.")
 
@@ -623,8 +658,9 @@ async def update_job_schedule(
     if employee_ids is not None:
         data["dispatched_employees"] = [{"employee_id": employee_id} for employee_id in employee_ids]
 
-    result = await _intake_request(
-        "PUT", f"/jobs/{job_id}/schedule", action=f"Schedule update for job {job_id}", json_data=data
+    result = await submit_intake_write(
+        "PUT", f"/jobs/{job_id}/schedule", action=f"Schedule update for job {job_id}",
+        json_data=data, operation_id=operation_id, capability="jobs.update_job_schedule", target_id=job_id,
     )
     if not isinstance(result, dict) or not _same_time(
         scheduled_start, result.get("start_time"), None
@@ -652,6 +688,7 @@ async def delete_job_schedule(job_id: str) -> str:
 async def dispatch_job_to_employees(
     job_id: str,
     employee_ids: List[str],
+    operation_id: Optional[str] = None,
 ) -> str:
     """
     Dispatch a job to specific employees.
@@ -659,10 +696,12 @@ async def dispatch_job_to_employees(
     Args:
         job_id: ID of the job
         employee_ids: List of employee IDs to dispatch the job to
+        operation_id: Stable host-supplied ID for this action when managed writes are enabled
     """
     data = {"dispatched_employees": [{"employee_id": employee_id} for employee_id in employee_ids]}
-    result = await _intake_request(
-        "PUT", f"/jobs/{job_id}/dispatch", action=f"Dispatch update for job {job_id}", json_data=data
+    result = await submit_intake_write(
+        "PUT", f"/jobs/{job_id}/dispatch", action=f"Dispatch update for job {job_id}",
+        json_data=data, operation_id=operation_id, capability="jobs.dispatch_job_to_employees", target_id=job_id,
     )
     return json.dumps(result, indent=2)
 
@@ -752,6 +791,7 @@ async def add_job_note(
     job_id: str,
     content: str,
     note_type: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> str:
     """
     Add a Housecall Pro job note. The API does not expose note visibility.
@@ -760,13 +800,15 @@ async def add_job_note(
         job_id: ID of the job
         content: Note content
         note_type: Legacy internal label. Omit for new calls. Customer-visible delivery is unsupported.
+        operation_id: Stable host-supplied ID for this action when managed writes are enabled
     """
     if not content.strip():
         raise ToolError("Job note content is required.")
     if note_type not in (None, "internal"):
         raise ToolError("Housecall Pro's job notes API cannot select note visibility or deliver a message.")
-    result = await _intake_request(
-        "POST", f"/jobs/{job_id}/notes", action=f"Note creation for job {job_id}", json_data={"content": content}
+    result = await submit_intake_write(
+        "POST", f"/jobs/{job_id}/notes", action=f"Note creation for job {job_id}",
+        json_data={"content": content}, operation_id=operation_id, capability="jobs.add_job_note", target_id=job_id,
     )
     if not _object_id(result) or result.get("content") != content:
         raise ToolError(f"Housecall Pro did not confirm the note for job {job_id}. Read the job notes before retrying.")

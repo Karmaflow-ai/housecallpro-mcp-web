@@ -84,5 +84,5 @@ class SkillsTest(unittest.TestCase):
                 if uri.endswith(".md"):
                     directory = posixpath.dirname(uri.removeprefix(package_root))
                     for target in re.findall(r"\]\(([^:)]+)\)", content["text"]):
-                        relative_path = posixpath.normpath(posixpath.join(directory, target))
+                        relative_path = posixpath.normpath(posixpath.join(directory, target.partition("#")[0]))
                         self.assertIn(f"{package_root}{relative_path}", resource_uris)

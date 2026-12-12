@@ -5,7 +5,7 @@ import json
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from housecallpro_jobs import _intake_request, _object_id, _same_time, check_time_range
+from housecallpro_jobs import _intake_request, _object_id, _same_time, check_time_range, submit_intake_write
 
 mcp = MCPServer("Housecall Pro Appointments")
 
@@ -25,6 +25,7 @@ async def _write_appointment(
     employee_ids: list[str],
     arrival_window_minutes: int | None,
     appointment_id: str | None = None,
+    operation_id: str | None = None,
 ) -> str:
     check_time_range(start_time, end_time)
     data = {
@@ -40,8 +41,10 @@ async def _write_appointment(
     endpoint = f"/jobs/{job_id}/appointments"
     if appointment_id is not None:
         endpoint += f"/{appointment_id}"
-    result = await _intake_request(
-        method, endpoint, action=f"Appointment write for job {job_id}", json_data=data
+    result = await submit_intake_write(
+        method, endpoint, action=f"Appointment write for job {job_id}",
+        json_data=data, operation_id=operation_id, target_id=job_id,
+        capability="appointments.update_appointment" if method == "PUT" else "appointments.create_appointment",
     )
     saved_id = _object_id(result)
     if (
@@ -64,9 +67,12 @@ async def create_appointment(
     end_time: str,
     employee_ids: list[str],
     arrival_window_minutes: int | None = None,
+    operation_id: str | None = None,
 ) -> str:
     """Add an appointment to an existing job. Supply ISO 8601 times and an explicit employee ID list."""
-    return await _write_appointment("POST", job_id, start_time, end_time, employee_ids, arrival_window_minutes)
+    return await _write_appointment(
+        "POST", job_id, start_time, end_time, employee_ids, arrival_window_minutes, operation_id=operation_id
+    )
 
 
 @mcp.tool()
@@ -77,10 +83,11 @@ async def update_appointment(
     end_time: str,
     employee_ids: list[str],
     arrival_window_minutes: int | None = None,
+    operation_id: str | None = None,
 ) -> str:
     """Update an appointment on an existing job. Supply both ISO 8601 times and the full employee ID list."""
     return await _write_appointment(
-        "PUT", job_id, start_time, end_time, employee_ids, arrival_window_minutes, appointment_id
+        "PUT", job_id, start_time, end_time, employee_ids, arrival_window_minutes, appointment_id, operation_id
     )
 
 

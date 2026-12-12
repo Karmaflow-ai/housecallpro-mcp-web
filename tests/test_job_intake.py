@@ -1,7 +1,7 @@
 import json
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from mcp.server.auth.settings import AuthSettings
@@ -123,9 +123,29 @@ class JobIntakeTest(unittest.TestCase):
         self.assert_tool_error(self.call("jobs.create_job", JOB_ARGS), "outcome unknown")
         self.assertEqual([r.method for r in self.requests], ["GET", "POST", "GET", "GET", "POST"])
 
+    def test_managed_mcp_create_reconciles_a_duplicate_without_a_second_post(self):
+        journal = Mock()
+        journal.claim.return_value = (1, None)
+        address = {"id": "adr_test", "type": "service"}
+        company = {"id": "company_test"}
+        arguments = {**JOB_ARGS, "operation_id": "test-intake-create"}
+        self.replies = [(200, address), (200, company), (201, JOB)]
+        with patch.dict("os.environ", {
+            "HOUSECALLPRO_WRITE_JOURNAL_BUCKET": "fixture-bucket",
+            "HOUSECALLPRO_WRITE_JOURNAL_HMAC_KEY": "synthetic-journal-key-for-testing-only",
+        }), patch("housecallpro_write_journal._journal", return_value=journal):
+            result = self.call("jobs.create_job", arguments)
+            self.assertFalse(result.get("isError", False), result)
+            receipt = journal.finish.call_args.args[2]
+            journal.claim.return_value = (None, receipt)
+            self.replies = [(200, address), (200, company)]
+            self.assert_tool_error(self.call("jobs.create_job", arguments), "Housecall Pro record ID: job_test")
+        self.assertEqual([r.method for r in self.requests], ["GET", "GET", "POST", "GET", "GET"])
+
     def test_schedule_single_job_and_add_content_only_note(self):
         self.replies = [
-            (200, JOB), (200, {"start_time": START_UTC, "end_time": END_UTC}),
+            (200, {**JOB, "schedule": {"appointments": []}}),
+            (200, {"start_time": START_UTC, "end_time": END_UTC}),
         ]
         result = self.call("jobs.update_job_schedule", {
             "job_id": "job_test", "scheduled_start": START, "scheduled_end": END,
@@ -168,6 +188,16 @@ class JobIntakeTest(unittest.TestCase):
             "start_time": START, "end_time": END, "dispatched_employees_ids": ["emp_test"],
         })
 
+    def test_missing_appointment_expansion_does_not_assume_a_single_visit(self):
+        self.replies = [(200, JOB), (200, {"appointments": [{"id": "apt_1"}, {"id": "apt_2"}]})]
+        result = self.call("jobs.update_job_schedule", {
+            "job_id": "job_test", "scheduled_start": START, "scheduled_end": END,
+        })
+        self.assert_tool_error(result, "multiple appointments")
+        self.assertEqual([(r.method, r.url.path) for r in self.requests], [
+            ("GET", "/jobs/job_test"), ("GET", "/jobs/job_test/appointments"),
+        ])
+
     def test_search_uses_separate_phone_and_property_queries_with_pagination(self):
         for args, query in (
             ({"phone": "4165550101", "first_name": "Pat"}, "4165550101"),
@@ -195,3 +225,27 @@ class JobIntakeTest(unittest.TestCase):
                 self.assertFalse(result.get("isError", False), result)
                 self.assertEqual(self.requests[-1].url.path, path)
                 self.assertEqual(self.requests[-1].url.params.get_list("expand[]"), ["do_not_service"])
+
+    def test_creates_a_company_and_preserves_the_unit_on_a_service_address(self):
+        self.replies = [(201, {"id": "cus_company", "company": "Synthetic business"})]
+        result = self.call("customers.create_customer", {
+            "company_name": "Synthetic business", "notifications_enabled": False,
+        })
+        self.assertFalse(result.get("isError", False), result)
+        self.assertEqual(json.loads(self.requests[-1].content), {
+            "company": "Synthetic business", "notifications_enabled": False,
+        })
+
+        payload = {
+            "street": "8 Fixture Road", "street_line_2": "Unit 4",
+            "city": "Fixture City", "state": "ON", "zip": "A0A 0A0", "country": "CA",
+        }
+        self.replies = [(200, {**payload, "id": "adr_saved", "type": "service"})]
+        result = self.call("customers.create_customer_address", {**payload, "customer_id": "cus_company"})
+        self.assertFalse(result.get("isError", False), result)
+        self.assertEqual(self.requests[-1].url.path, "/customers/cus_company/addresses")
+        self.assertEqual(json.loads(self.requests[-1].content), payload)
+
+        self.replies = [(200, {**payload, "id": "adr_other", "street_line_2": None, "type": "service"})]
+        result = self.call("customers.create_customer_address", {**payload, "customer_id": "cus_company"})
+        self.assert_tool_error(result, "returned address adr_other")

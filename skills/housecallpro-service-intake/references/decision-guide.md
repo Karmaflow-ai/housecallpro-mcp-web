@@ -35,3 +35,14 @@ If the caller changes sites, recheck account association, coverage, relevant job
 An empty search in one provider branch says nothing about another. Resolve branch scope before creating records. If a reschedule is blocked, preserve the existing visit. Never create a replacement job to bypass a restriction.
 
 Keep confirmed IDs internally, including a customer saved before an address failure. Send the verified outcome, pending action, blocker and permitted callback details through the configured handoff. Report only confirmed outcomes. If no route is available, give the approved contact option if known.
+
+## Run the address matcher
+
+Pass JSON with `confirmed` and `candidates` on stdin. Use one format for `street`, `locality`, `country`, `region`, `postal_code`, and `unit`. Omit unknown fields. Use null for region, postal code, or unit only when confirmed inapplicable. Include the original `address_id` and `type` for each candidate from the resolved customer's saved addresses. Set `require_service_type` to true before a job write. Send only address fields and the required address record identifiers.
+
+On Karmaflow, call `run_skill_script` with `skill_name: "housecallpro-service-intake"`, `file_path: "scripts/match_service_address.py"`, and the encoded JSON as `stdin`. Use the JSON at `untrusted_output.stdout` after `outcome: "completed"` and `exit_code: 0`. If execution or parsing fails, compare the verified fields directly and clarify any uncertainty.
+
+- `match` gives the unique `address_id`. Use it unchanged and keep it in tool data.
+- `no_match` applies to the records supplied. Check relevant pages and fields before ruling out a saved address.
+- `ambiguous` or `insufficient_input` calls for one targeted question if a missing fact can resolve it. Otherwise follow the handoff policy.
+- `invalid_input` calls for correcting the mapping from verified fields or leaving the match unresolved.
