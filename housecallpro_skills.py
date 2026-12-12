@@ -28,6 +28,7 @@ class ServiceIntakeSkills(Extension):
         manifest = []
         files = {
             "SKILL.md": "text/markdown",
+            "references/decision-guide.md": "text/markdown",
             "references/tenant-policy.md": "text/markdown",
             "references/job-writes.md": "text/markdown",
             "scripts/match_service_address.py": "text/x-python",

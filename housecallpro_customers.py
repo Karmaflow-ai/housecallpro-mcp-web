@@ -65,6 +65,7 @@ async def get_customers(
     address: Optional[str] = None,
     query: Optional[str] = None,
     page_size: Optional[int] = None,
+    include_do_not_service: bool = False,
 ) -> dict:
     """
     Search for a page of Housecall Pro customer candidates.
@@ -88,6 +89,7 @@ async def get_customers(
         address: Full or partial service address to search with Housecall Pro's q field
         query: Explicit Housecall Pro q search string
         page_size: Number of candidates per page (default 50, maximum 200)
+        include_do_not_service: Request the Housecall Pro service-hold flag when required by tenant policy
     """
     params = {
         "page": page,
@@ -109,6 +111,8 @@ async def get_customers(
         clean_params["page_size"] = max(1, min(clean_params["page_size"], 200))
     if "page" in clean_params:
         clean_params["page"] = max(1, clean_params["page"])
+    if include_do_not_service:
+        clean_params["expand[]"] = ["do_not_service"]
 
     name = " ".join(value for value in (first_name, last_name) if value)
     for value in (query, phone, address, email, name, company_name):
@@ -120,15 +124,17 @@ async def get_customers(
 
 
 @mcp.tool()
-async def get_customer(customer_id: str) -> dict:
+async def get_customer(customer_id: str, include_do_not_service: bool = False) -> dict:
     """
     Get a specific customer by ID.
     
     Args:
         customer_id: The unique identifier for the customer
+        include_do_not_service: Request the Housecall Pro service-hold flag when required by tenant policy
     """
     try:
-        return await make_api_request("GET", f"/customers/{customer_id}")
+        params = {"expand[]": ["do_not_service"]} if include_do_not_service else None
+        return await make_api_request("GET", f"/customers/{customer_id}", params=params)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             return {"error": f"Customer {customer_id} not found"}

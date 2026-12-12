@@ -1,4 +1,6 @@
 import hashlib
+import posixpath
+import re
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +70,9 @@ class SkillsTest(unittest.TestCase):
                 SKILL_URI.replace("SKILL.md", "references/job-writes.md"),
                 {resource["uri"] for resource in entry["resources"]},
             )
+            package_root = SKILL_URI.removesuffix("SKILL.md")
+            resource_uris = {resource["uri"] for resource in entry["resources"]}
+            self.assertIn(f"{package_root}references/decision-guide.md", resource_uris)
             for resource in entry["resources"]:
                 uri = resource["uri"]
                 content, = request("resources/read", {"uri": uri}).json()["result"]["contents"]
@@ -76,3 +81,8 @@ class SkillsTest(unittest.TestCase):
                 self.assertEqual(resource["digest"], "sha256:" + hashlib.sha256(raw).hexdigest())
                 if uri == SKILL_URI:
                     self.assertEqual(yaml.safe_load(content["text"].split("---\n", 2)[1]), entry["frontmatter"])
+                if uri.endswith(".md"):
+                    directory = posixpath.dirname(uri.removeprefix(package_root))
+                    for target in re.findall(r"\]\(([^:)]+)\)", content["text"]):
+                        relative_path = posixpath.normpath(posixpath.join(directory, target))
+                        self.assertIn(f"{package_root}{relative_path}", resource_uris)

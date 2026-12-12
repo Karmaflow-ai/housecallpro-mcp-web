@@ -182,3 +182,16 @@ class JobIntakeTest(unittest.TestCase):
             self.assertEqual(params["page"], "2")
             self.assertEqual(params["page_size"], "10")
             self.assertNotIn("per_page", params)
+
+    def test_customer_tools_can_request_the_service_hold_flag(self):
+        customer = {"id": "cus_test", "do_not_service": True}
+        for name, args, path, payload in (
+            ("customers.get_customers", {"phone": "4165550101"}, "/customers", {"customers": [customer]}),
+            ("customers.get_customer", {"customer_id": "cus_test"}, "/customers/cus_test", customer),
+        ):
+            with self.subTest(name=name):
+                self.replies = [(200, payload)]
+                result = self.call(name, {**args, "include_do_not_service": True})
+                self.assertFalse(result.get("isError", False), result)
+                self.assertEqual(self.requests[-1].url.path, path)
+                self.assertEqual(self.requests[-1].url.params.get_list("expand[]"), ["do_not_service"])
