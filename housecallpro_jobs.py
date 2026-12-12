@@ -9,6 +9,7 @@ notes, tags, and more.
 
 import json
 import os
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
 
 import httpx
@@ -99,6 +100,82 @@ async def make_api_request(
 
 # Job Management Tools
 
+def check_time_range(start: str, end: str | None) -> None:
+    """Validate ISO 8601 timestamps and the order of a supplied time range."""
+    if "T" not in start or (end is not None and "T" not in end):
+        raise ToolError("Supply ISO 8601 date and time values.")
+    try:
+        start_at = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        if end is None:
+            return
+        end_at = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        if end_at <= start_at:
+            raise ToolError("The end time must be after the start time.")
+    except (ValueError, TypeError) as exc:
+        raise ToolError("Use ISO 8601 timestamps with consistent timezone offsets.") from exc
+
+
+def _same_time(expected: str, actual: Any, local: Any, *, actual_is_utc: bool = False) -> bool:
+    expected_at = datetime.fromisoformat(expected.replace("Z", "+00:00"))
+    stored = local or actual
+    if not isinstance(stored, str):
+        return False
+    try:
+        saved_at = datetime.fromisoformat(stored.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if not local and actual_is_utc and saved_at.tzinfo is None:
+        saved_at = saved_at.replace(tzinfo=timezone.utc)
+    if local and expected_at.tzinfo is None:
+        saved_at = saved_at.replace(tzinfo=None)
+    return expected_at == saved_at
+
+
+async def _intake_request(method, endpoint, *, action, json_data=None, params=None):
+    """Surface bounded errors, including writes with an uncertain outcome."""
+    is_write = method != "GET"
+    unknown = f"{action} outcome unknown. Reconcile the Housecall Pro record before any retry."
+    try:
+        return await make_api_request(method, endpoint, json_data=json_data, params=params)
+    except RuntimeError as exc:
+        upstream_error = exc.__cause__
+        if not isinstance(upstream_error, httpx.HTTPStatusError):
+            raise
+        status = upstream_error.response.status_code
+        if is_write and (status >= 500 or status in (408, 409)):
+            raise ToolError(f"{unknown} HTTP {status}.") from exc
+        raise ToolError(f"{action} rejected by Housecall Pro (HTTP {status}).") from exc
+    except (httpx.RequestError, ValueError) as exc:
+        message = unknown if is_write else f"{action} could not be verified in Housecall Pro."
+        raise ToolError(message) from exc
+
+
+def _object_id(record: Any) -> str | None:
+    value = record.get("id") if isinstance(record, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _job_creation_issue(job, customer_id, address_id, start, end, employee_ids, notes):
+    if _object_id(job.get("customer")) != customer_id or _object_id(job.get("address")) != address_id:
+        return "the requested customer and service address"
+    if start:
+        schedule = job.get("schedule") or {}
+        if not isinstance(schedule, dict) or not all(
+            _same_time(value, schedule.get(field), schedule.get(f"{field}_local"), actual_is_utc=True)
+            for field, value in (("scheduled_start", start), ("scheduled_end", end))
+        ):
+            return "the requested schedule"
+    if employee_ids and not set(employee_ids).issubset(
+        {_object_id(employee) for employee in job.get("assigned_employees") or []}
+    ):
+        return "the requested employee assignment"
+    if notes and not any(
+        isinstance(note, dict) and note.get("content") == notes
+        for note in job.get("notes") or []
+    ):
+        return "the requested job note"
+    return None
+
 @mcp.tool()
 async def get_jobs(
     customer_id: Optional[str] = None,
@@ -123,6 +200,7 @@ async def get_jobs(
     scheduled_start_max: Optional[str] = None,
     scheduled_end_min: Optional[str] = None,
     scheduled_end_max: Optional[str] = None,
+    expand: Optional[List[str]] = None,
 ) -> str:
     """
     Retrieve a list of jobs with optional filtering.
@@ -150,6 +228,7 @@ async def get_jobs(
         scheduled_start_max: Maximum scheduled start time (ISO 8601)
         scheduled_end_min: Minimum scheduled end time (ISO 8601)
         scheduled_end_max: Maximum scheduled end time (ISO 8601)
+        expand: Additional fields such as appointments
     """
     params = {}
     
@@ -157,6 +236,7 @@ async def get_jobs(
         params["customer_id"] = customer_id
     if employee_id:
         params["employee_id"] = employee_id
+        params["employee_ids[]"] = [employee_id]
     if status:
         params["status"] = status
     if date_start:
@@ -191,6 +271,8 @@ async def get_jobs(
         params["scheduled_end_min"] = scheduled_end_min
     if scheduled_end_max:
         params["scheduled_end_max"] = scheduled_end_max
+    if expand:
+        params["expand[]"] = expand
     
     try:
         result = await make_api_request("GET", "/jobs", params=params)
@@ -200,15 +282,17 @@ async def get_jobs(
 
 
 @mcp.tool()
-async def get_job_by_id(job_id: str) -> str:
+async def get_job_by_id(job_id: str, expand: Optional[List[str]] = None) -> str:
     """
     Get detailed information about a specific job.
     
     Args:
         job_id: The ID of the job to retrieve
+        expand: Additional fields such as appointments or attachments
     """
     try:
-        result = await make_api_request("GET", f"/jobs/{job_id}")
+        params = {"expand[]": expand} if expand else None
+        result = await make_api_request("GET", f"/jobs/{job_id}", params=params)
     except RuntimeError as exc:
         upstream_error = exc.__cause__
         if not isinstance(upstream_error, httpx.HTTPStatusError):
@@ -225,7 +309,7 @@ async def get_job_by_id(job_id: str) -> str:
 @mcp.tool()
 async def create_job(
     customer_id: str,
-    work_status: str = "needs_scheduling",
+    address_id: str,
     description: Optional[str] = None,
     tags: Optional[List[str]] = None,
     lead_source: Optional[str] = None,
@@ -233,46 +317,87 @@ async def create_job(
     scheduled_start: Optional[str] = None,
     scheduled_end: Optional[str] = None,
     employee_ids: Optional[List[str]] = None,
+    notes: Optional[str] = None,
+    arrival_window: Optional[int] = None,
+    work_status: Optional[str] = None,
 ) -> str:
     """
-    Create a new job.
+    Create one job at a verified saved service address. Reconcile any uncertain
+    outcome by reading existing jobs before retrying. Creation may trigger
+    Housecall Pro automations according to company settings.
     
     Args:
         customer_id: ID of the customer for this job (required)
-        work_status: Status of the job (needs_scheduling, scheduled, in_progress, completed, cancelled)
-        description: Description of the job
+        address_id: Confirmed Housecall Pro service address ID for this customer
+        description: Legacy alias for notes, stored as a Housecall Pro job note
         tags: List of tags to apply to the job
         lead_source: Source of the lead
-        note_to_customer: Note visible to the customer
-        scheduled_start: Scheduled start time (ISO 8601)
-        scheduled_end: Scheduled end time (ISO 8601)
+        note_to_customer: Unsupported. Omit this field.
+        scheduled_start: ISO 8601 start time. Include the confirmed timezone offset.
+        scheduled_end: ISO 8601 end time. Required when scheduled_start is supplied.
         employee_ids: List of employee IDs to assign to the job
+        notes: Job note for the requested work. Housecall Pro controls visibility.
+        arrival_window: Arrival window length in minutes when scheduling the job
+        work_status: Legacy input. Omit it to let Housecall Pro derive the status.
     """
-    data = {
-        "customer_id": customer_id,
-        "work_status": work_status,
-    }
-    
-    if description:
-        data["description"] = description
-    if tags:
-        data["tags"] = tags
-    if lead_source:
-        data["lead_source"] = lead_source
-    if note_to_customer:
-        data["note_to_customer"] = note_to_customer
-    if scheduled_start:
-        data["scheduled_start"] = scheduled_start
-    if scheduled_end:
-        data["scheduled_end"] = scheduled_end
-    if employee_ids:
-        data["employee_ids"] = employee_ids
-    
-    try:
-        result = await make_api_request("POST", "/jobs", json_data=data)
+    if not customer_id.strip() or not address_id.strip():
+        raise ToolError("A customer ID and a confirmed saved service address ID are required.")
+    if note_to_customer is not None:
+        raise ToolError("Housecall Pro job creation does not support note_to_customer.")
+    if notes is not None and description is not None and notes != description:
+        raise ToolError("Supply notes or the legacy description with the same content.")
+    notes = notes if notes is not None else description
+    scheduling = scheduled_start is not None or scheduled_end is not None or arrival_window is not None
+    if scheduling and (not scheduled_start or not scheduled_end):
+        raise ToolError("Supply both scheduled_start and scheduled_end to schedule at creation.")
+    if work_status not in (None, "needs_scheduling", "scheduled") or (
+        work_status == "scheduled" and not scheduling
+    ):
+        raise ToolError("Housecall Pro derives job status from the schedule and work state.")
+    if scheduling:
+        check_time_range(scheduled_start, scheduled_end)
+    if arrival_window is not None and arrival_window < 0:
+        raise ToolError("Arrival window minutes must be zero or greater.")
+
+    address = await _intake_request(
+        "GET", f"/customers/{customer_id}/addresses/{address_id}", action="Service address lookup"
+    )
+    if _object_id(address) != address_id or address.get("type") != "service":
+        raise ToolError("Housecall Pro did not confirm this customer's saved service address. No job was created.")
+
+    data = {"customer_id": customer_id, "address_id": address_id}
+    for key, value in (
+        ("notes", notes), ("tags", tags), ("lead_source", lead_source),
+        ("assigned_employee_ids", employee_ids),
+    ):
+        if value is not None:
+            data[key] = value
+    if scheduling:
+        data["schedule"] = {"scheduled_start": scheduled_start, "scheduled_end": scheduled_end}
+        if arrival_window is not None:
+            data["schedule"]["arrival_window"] = arrival_window
+
+    result = await _intake_request("POST", "/jobs", action="Job creation", json_data=data)
+    job_id = _object_id(result)
+    if not job_id:
+        raise ToolError("Job creation outcome unknown. Housecall Pro returned no job ID. Reconcile before retrying.")
+
+    def issue(record):
+        return _job_creation_issue(record, customer_id, address_id, scheduled_start, scheduled_end, employee_ids, notes)
+
+    unverified = issue(result)
+    if not unverified:
         return json.dumps(result, indent=2)
-    except Exception as e:
-        return json.dumps({"error": f"Error creating job: {str(e)}"}, indent=2)
+    try:
+        saved = await _intake_request("GET", f"/jobs/{job_id}", action="Created job lookup")
+    except ToolError as exc:
+        raise ToolError(f"Job {job_id} was created. Could not verify {unverified}. Reconcile this job before continuing.") from exc
+    if _object_id(saved) != job_id:
+        raise ToolError(f"Job {job_id} was created. The read-back did not confirm its ID. Reconcile this job before continuing.")
+    unverified = issue(saved)
+    if unverified:
+        raise ToolError(f"Job {job_id} was created. Housecall Pro did not confirm {unverified}. Reconcile this job before continuing.")
+    return json.dumps(saved, indent=2)
 
 
 # Job Attachments
@@ -457,31 +582,55 @@ async def delete_job_line_item(job_id: str, line_item_id: str) -> str:
 async def update_job_schedule(
     job_id: str,
     scheduled_start: str,
-    scheduled_end: str,
+    scheduled_end: Optional[str] = None,
     employee_ids: Optional[List[str]] = None,
+    arrival_window_in_minutes: Optional[int] = None,
+    notify: bool = False,
+    notify_pro: bool = False,
 ) -> str:
     """
-    Update the schedule for a job.
+    Update the schedule for an existing job with at most one appointment.
     
     Args:
         job_id: ID of the job
         scheduled_start: Scheduled start time (ISO 8601)
         scheduled_end: Scheduled end time (ISO 8601)
-        employee_ids: List of employee IDs to assign to the job
+        employee_ids: Employee IDs to assign. Omit to leave assignment to Housecall Pro.
+        arrival_window_in_minutes: Arrival window length in minutes
+        notify: Ask Housecall Pro to notify the customer
+        notify_pro: Ask Housecall Pro to notify the employee
     """
-    data = {
-        "scheduled_start": scheduled_start,
-        "scheduled_end": scheduled_end,
-    }
-    
-    if employee_ids:
-        data["employee_ids"] = employee_ids
-    
-    try:
-        result = await make_api_request("PUT", f"/jobs/{job_id}/schedule", json_data=data)
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return json.dumps({"error": f"Error updating schedule for job {job_id}: {str(e)}"}, indent=2)
+    check_time_range(scheduled_start, scheduled_end)
+    if arrival_window_in_minutes is not None and arrival_window_in_minutes < 0:
+        raise ToolError("Arrival window minutes must be zero or greater.")
+    job = await _intake_request(
+        "GET", f"/jobs/{job_id}", action="Job schedule preflight", params={"expand[]": ["appointments"]}
+    )
+    if _object_id(job) != job_id:
+        raise ToolError("Housecall Pro did not confirm the job ID. No schedule change was requested.")
+    schedule = job.get("schedule") or {}
+    if not isinstance(schedule, dict):
+        raise ToolError("Housecall Pro returned an invalid schedule. No schedule change was requested.")
+    appointments = job.get("appointments") or schedule.get("appointments") or []
+    if len(appointments) > 1:
+        raise ToolError("This job has multiple appointments. Select the appointment and update it by ID.")
+
+    data = {"start_time": scheduled_start, "notify": notify, "notify_pro": notify_pro}
+    if scheduled_end is not None:
+        data["end_time"] = scheduled_end
+    if arrival_window_in_minutes is not None:
+        data["arrival_window_in_minutes"] = arrival_window_in_minutes
+    if employee_ids is not None:
+        data["dispatched_employees"] = [{"employee_id": employee_id} for employee_id in employee_ids]
+
+    result = await _intake_request(
+        "PUT", f"/jobs/{job_id}/schedule", action=f"Schedule update for job {job_id}", json_data=data
+    )
+    if not isinstance(result, dict) or not _same_time(
+        scheduled_start, result.get("start_time"), None
+    ) or (scheduled_end is not None and not _same_time(scheduled_end, result.get("end_time"), None)):
+        raise ToolError(f"Housecall Pro did not confirm the requested schedule for job {job_id}. Read the job before retrying.")
+    return json.dumps(result, indent=2)
 
 
 @mcp.tool()
@@ -511,15 +660,11 @@ async def dispatch_job_to_employees(
         job_id: ID of the job
         employee_ids: List of employee IDs to dispatch the job to
     """
-    data = {
-        "employee_ids": employee_ids
-    }
-    
-    try:
-        result = await make_api_request("POST", f"/jobs/{job_id}/dispatch", json_data=data)
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return json.dumps({"error": f"Error dispatching job {job_id}: {str(e)}"}, indent=2)
+    data = {"dispatched_employees": [{"employee_id": employee_id} for employee_id in employee_ids]}
+    result = await _intake_request(
+        "PUT", f"/jobs/{job_id}/dispatch", action=f"Dispatch update for job {job_id}", json_data=data
+    )
+    return json.dumps(result, indent=2)
 
 
 # Job Input Materials
@@ -606,26 +751,26 @@ async def remove_job_tag(job_id: str, tag: str) -> str:
 async def add_job_note(
     job_id: str,
     content: str,
-    note_type: str = "internal",
+    note_type: Optional[str] = None,
 ) -> str:
     """
-    Add a note to a job.
+    Add a Housecall Pro job note. The API does not expose note visibility.
     
     Args:
         job_id: ID of the job
         content: Note content
-        note_type: Type of note (internal, customer_visible)
+        note_type: Legacy internal label. Omit for new calls. Customer-visible delivery is unsupported.
     """
-    data = {
-        "content": content,
-        "note_type": note_type,
-    }
-    
-    try:
-        result = await make_api_request("POST", f"/jobs/{job_id}/notes", json_data=data)
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        return json.dumps({"error": f"Error adding note to job {job_id}: {str(e)}"}, indent=2)
+    if not content.strip():
+        raise ToolError("Job note content is required.")
+    if note_type not in (None, "internal"):
+        raise ToolError("Housecall Pro's job notes API cannot select note visibility or deliver a message.")
+    result = await _intake_request(
+        "POST", f"/jobs/{job_id}/notes", action=f"Note creation for job {job_id}", json_data={"content": content}
+    )
+    if not _object_id(result) or result.get("content") != content:
+        raise ToolError(f"Housecall Pro did not confirm the note for job {job_id}. Read the job notes before retrying.")
+    return json.dumps(result, indent=2)
 
 
 @mcp.tool()

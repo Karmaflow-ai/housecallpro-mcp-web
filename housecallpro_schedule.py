@@ -81,14 +81,23 @@ async def update_schedule_windows(schedule_settings: Dict[str, Any]) -> Dict[str
 
 @mcp.tool()
 async def get_booking_windows(
-    start_date: Optional[str] = None, show_for_days: Optional[int] = None
+    start_date: Optional[str] = None,
+    show_for_days: Optional[int] = None,
+    service_id: Optional[str] = None,
+    service_duration: Optional[int] = None,
+    price_form_id: Optional[str] = None,
+    employee_ids: Optional[list[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Retrieves available booking windows using configured online booking rules.
+    Retrieves available windows using configured online booking rules. This does not reserve a slot.
 
     Args:
-        start_date: Optional date string (YYYY-MM-DD) indicating when to begin the search.
+        start_date: ISO 8601 local date and time to start the search
         show_for_days: Optional number of days to include in the response.
+        service_id: Configured service used for eligibility and duration
+        service_duration: Override the service duration in minutes
+        price_form_id: Filter by employees assigned to this price form
+        employee_ids: Filter availability for specific employees
 
     Returns:
         A dictionary containing available booking windows.
@@ -99,6 +108,14 @@ async def get_booking_windows(
         params["start_date"] = start_date
     if show_for_days is not None:
         params["show_for_days"] = str(show_for_days)
+    if service_id is not None:
+        params["service_id"] = service_id
+    if service_duration is not None:
+        params["service_duration"] = service_duration
+    if price_form_id is not None:
+        params["price_form_id"] = price_form_id
+    if employee_ids:
+        params["employee_ids[]"] = employee_ids
     async with httpx.AsyncClient() as client:
         response = await client.get(
             f"{API_BASE_URL}/company/schedule_availability/booking_windows",

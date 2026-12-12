@@ -51,11 +51,21 @@ class SkillsTest(unittest.TestCase):
             self.assertIn("io.modelcontextprotocol/skills", capabilities["extensions"])
             tools = request("tools/list").json()["result"]["tools"]
             self.assertIn("jobs.get_job_by_id", {tool["name"] for tool in tools})
-            entry, = request("skills/list").json()["result"]["skills"]
-            self.assertEqual(entry, request("skills/get", {"uri": SKILL_URI}).json()["result"]["skill"])
+            listed = request("skills/list").json()["result"]
+            fetched = request("skills/get", {"uri": SKILL_URI}).json()["result"]
+            entry, = listed["skills"]
+            self.assertEqual(entry, fetched["skill"])
+            for result in (listed, fetched):
+                self.assertEqual(result["resultType"], "complete")
+                self.assertEqual(result["cacheScope"], "public")
+                self.assertGreater(result["ttlMs"], 0)
             self.assertEqual(request("skills/get", {"uri": "skill://unknown/SKILL.md"}).json()["error"]["code"], -32602)
             self.assertIn(
                 SKILL_URI.replace("SKILL.md", "scripts/match_service_address.py"),
+                {resource["uri"] for resource in entry["resources"]},
+            )
+            self.assertIn(
+                SKILL_URI.replace("SKILL.md", "references/job-writes.md"),
                 {resource["uri"] for resource in entry["resources"]},
             )
             for resource in entry["resources"]:

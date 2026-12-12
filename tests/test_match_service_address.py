@@ -7,10 +7,10 @@ from housecallpro_skills import SKILL_ROOT
 
 
 class AddressMatcherTest(unittest.TestCase):
-    def run_matcher(self, confirmed, candidates):
+    def run_matcher(self, confirmed, candidates, **options):
         run = subprocess.run(
             [sys.executable, str(SKILL_ROOT / "scripts/match_service_address.py")],
-            input=json.dumps({"confirmed": confirmed, "candidates": candidates}),
+            input=json.dumps({"confirmed": confirmed, "candidates": candidates, **options}),
             capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -35,4 +35,20 @@ class AddressMatcherTest(unittest.TestCase):
                 self.assertEqual(self.run_matcher(target, [incomplete]),
                                  {"status": "insufficient_input"})
                 self.assertEqual(self.run_matcher(target, [candidate, incomplete]),
+                                 {"status": "ambiguous"})
+
+    def test_write_match_requires_service_type_and_consistent_saved_fields(self):
+        target = dict(street="10 Test Road", locality="Portland", country="US",
+                      region="OR", postal_code="97035", unit="2")
+        candidate = {**target, "address_id": "adr_test"}
+        service = {**candidate, "type": "service"}
+        billing = {**candidate, "type": "billing"}
+        self.assertEqual(self.run_matcher(target, [billing]), {"status": "no_match"})
+        self.assertEqual(self.run_matcher(target, [candidate], require_service_type=True),
+                         {"status": "insufficient_input"})
+        self.assertEqual(self.run_matcher(target, [service], require_service_type=True),
+                         {"status": "match", "address_id": "adr_test"})
+        for conflict in ({**service, "unit": "3"}, billing):
+            for candidates in ([service, conflict], [conflict, service]):
+                self.assertEqual(self.run_matcher(target, candidates, require_service_type=True),
                                  {"status": "ambiguous"})

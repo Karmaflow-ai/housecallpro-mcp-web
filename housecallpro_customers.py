@@ -61,18 +61,20 @@ async def get_customers(
     created_start: Optional[str] = None,
     created_end: Optional[str] = None,
     updated_start: Optional[str] = None,
-    updated_end: Optional[str] = None
+    updated_end: Optional[str] = None,
+    address: Optional[str] = None,
+    query: Optional[str] = None,
+    page_size: Optional[int] = None,
 ) -> dict:
     """
-    Retrieve the best matching customer profile for the provided query details.
+    Search for a page of Housecall Pro customer candidates.
 
-    The tool searches Housecall Pro for customers matching the supplied filters,
-    returns the single most relevant profile, or reports that no confident match
-    could be found.
+    Verify returned identifiers before choosing a customer. Use separate searches
+    for phone, address, email, or name. Check pagination before concluding no match.
 
     Args:
         page: Page number to fetch when querying the API (default: 1)
-        per_page: Number of customers fetched per page (default: 50, max supported by API: 200)
+        per_page: Legacy alias for page_size
         email: Exact email address to match
         phone: Phone number (any format) to match
         company_name: Company name to match
@@ -83,10 +85,13 @@ async def get_customers(
         created_end: Filter by creation date end (ISO 8601 format)
         updated_start: Filter by update date start (ISO 8601 format)
         updated_end: Filter by update date end (ISO 8601 format)
+        address: Full or partial service address to search with Housecall Pro's q field
+        query: Explicit Housecall Pro q search string
+        page_size: Number of candidates per page (default 50, maximum 200)
     """
     params = {
         "page": page,
-        "per_page": per_page,
+        "page_size": page_size if page_size is not None else per_page,
         "email": email,
         "phone": phone,
         "company_name": company_name,
@@ -100,19 +105,16 @@ async def get_customers(
     }
 
     clean_params = {k: v for k, v in params.items() if v is not None}
-    if "per_page" in clean_params:
-        try:
-            clean_params["per_page"] = max(1, min(int(clean_params["per_page"]), 200))
-        except (ValueError, TypeError):
-            clean_params.pop("per_page", None)
+    if "page_size" in clean_params:
+        clean_params["page_size"] = max(1, min(clean_params["page_size"], 200))
     if "page" in clean_params:
-        try:
-            clean_params["page"] = max(1, int(clean_params["page"]))
-        except (ValueError, TypeError):
-            clean_params.pop("page", None)
+        clean_params["page"] = max(1, clean_params["page"])
 
-    if phone:
-        clean_params.setdefault("q", str(phone).strip())
+    name = " ".join(value for value in (first_name, last_name) if value)
+    for value in (query, phone, address, email, name, company_name):
+        if value and value.strip():
+            clean_params["q"] = value.strip()
+            break
 
     return await make_api_request("GET", "/customers", params=clean_params)
 
@@ -261,14 +263,25 @@ async def update_customer(
 
 
 @mcp.tool()
-async def get_customer_addresses(customer_id: str) -> dict:
+async def get_customer_addresses(
+    customer_id: str,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+) -> dict:
     """
-    Get all addresses for a specific customer.
+    Get a page of saved addresses for a specific customer, including address types.
     
     Args:
         customer_id: The unique identifier for the customer
+        page: Page number to retrieve
+        page_size: Number of addresses on the page (maximum 200)
     """
-    return await make_api_request("GET", f"/customers/{customer_id}/addresses")
+    params = {}
+    if page is not None:
+        params["page"] = max(1, page)
+    if page_size is not None:
+        params["page_size"] = max(1, min(page_size, 200))
+    return await make_api_request("GET", f"/customers/{customer_id}/addresses", params=params)
 
 
 @mcp.tool()

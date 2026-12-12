@@ -12,6 +12,7 @@ from mcp_types import INVALID_PARAMS, RequestParams
 SKILL_NAME = "housecallpro-service-intake"
 SKILL_ROOT = Path(__file__).resolve().parent / "skills" / SKILL_NAME
 SKILL_URI = f"skill://{SKILL_NAME}/SKILL.md"
+_CACHE_METADATA = {"ttlMs": 300_000, "cacheScope": "public"}
 
 
 class GetSkillParams(RequestParams):
@@ -28,6 +29,7 @@ class ServiceIntakeSkills(Extension):
         files = {
             "SKILL.md": "text/markdown",
             "references/tenant-policy.md": "text/markdown",
+            "references/job-writes.md": "text/markdown",
             "scripts/match_service_address.py": "text/x-python",
         }
         for relative_path, mime_type in files.items():
@@ -62,9 +64,9 @@ class ServiceIntakeSkills(Extension):
         )
 
     async def _list_skills(self, ctx, params):
-        return {"resultType": "complete", "skills": [self._entry]}
+        return {"resultType": "complete", "skills": [self._entry], **_CACHE_METADATA}
 
     async def _get_skill(self, ctx, params):
         if params.uri != SKILL_URI:
             raise MCPError(INVALID_PARAMS, "Unknown skill URI")
-        return {"resultType": "complete", "skill": self._entry}
+        return {"resultType": "complete", "skill": self._entry, **_CACHE_METADATA}
