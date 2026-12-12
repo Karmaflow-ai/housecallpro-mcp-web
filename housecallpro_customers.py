@@ -11,13 +11,16 @@ from typing import Optional, Dict, Any, List
 
 import httpx
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from housecallpro_jobs import _object_id, submit_intake_write
 
 # Load environment variables
 load_dotenv()
 
-# FastMCP server
-mcp = FastMCP("Housecall Pro Customers")
+# MCPServer server
+mcp = MCPServer("Housecall Pro Customers")
 
 # Configuration
 API_KEY = os.getenv("HOUSECALL_PRO_API_KEY")
@@ -61,18 +64,21 @@ async def get_customers(
     created_start: Optional[str] = None,
     created_end: Optional[str] = None,
     updated_start: Optional[str] = None,
-    updated_end: Optional[str] = None
+    updated_end: Optional[str] = None,
+    address: Optional[str] = None,
+    query: Optional[str] = None,
+    page_size: Optional[int] = None,
+    include_do_not_service: bool = False,
 ) -> dict:
     """
-    Retrieve the best matching customer profile for the provided query details.
+    Search for a page of Housecall Pro customer candidates.
 
-    The tool searches Housecall Pro for customers matching the supplied filters,
-    returns the single most relevant profile, or reports that no confident match
-    could be found.
+    Verify returned identifiers before choosing a customer. Use separate searches
+    for phone, address, email, or name. Check pagination before concluding no match.
 
     Args:
         page: Page number to fetch when querying the API (default: 1)
-        per_page: Number of customers fetched per page (default: 50, max supported by API: 200)
+        per_page: Legacy alias for page_size
         email: Exact email address to match
         phone: Phone number (any format) to match
         company_name: Company name to match
@@ -83,10 +89,14 @@ async def get_customers(
         created_end: Filter by creation date end (ISO 8601 format)
         updated_start: Filter by update date start (ISO 8601 format)
         updated_end: Filter by update date end (ISO 8601 format)
+        address: Full or partial service address to search with Housecall Pro's q field
+        query: Explicit Housecall Pro q search string
+        page_size: Number of candidates per page (default 50, maximum 200)
+        include_do_not_service: Request the Housecall Pro service-hold flag when required by tenant policy
     """
     params = {
         "page": page,
-        "per_page": per_page,
+        "page_size": page_size if page_size is not None else per_page,
         "email": email,
         "phone": phone,
         "company_name": company_name,
@@ -100,33 +110,34 @@ async def get_customers(
     }
 
     clean_params = {k: v for k, v in params.items() if v is not None}
-    if "per_page" in clean_params:
-        try:
-            clean_params["per_page"] = max(1, min(int(clean_params["per_page"]), 200))
-        except (ValueError, TypeError):
-            clean_params.pop("per_page", None)
+    if "page_size" in clean_params:
+        clean_params["page_size"] = max(1, min(clean_params["page_size"], 200))
     if "page" in clean_params:
-        try:
-            clean_params["page"] = max(1, int(clean_params["page"]))
-        except (ValueError, TypeError):
-            clean_params.pop("page", None)
+        clean_params["page"] = max(1, clean_params["page"])
+    if include_do_not_service:
+        clean_params["expand[]"] = ["do_not_service"]
 
-    if phone:
-        clean_params.setdefault("q", str(phone).strip())
+    name = " ".join(value for value in (first_name, last_name) if value)
+    for value in (query, phone, address, email, name, company_name):
+        if value and value.strip():
+            clean_params["q"] = value.strip()
+            break
 
     return await make_api_request("GET", "/customers", params=clean_params)
 
 
 @mcp.tool()
-async def get_customer(customer_id: str) -> dict:
+async def get_customer(customer_id: str, include_do_not_service: bool = False) -> dict:
     """
     Get a specific customer by ID.
     
     Args:
         customer_id: The unique identifier for the customer
+        include_do_not_service: Request the Housecall Pro service-hold flag when required by tenant policy
     """
     try:
-        return await make_api_request("GET", f"/customers/{customer_id}")
+        params = {"expand[]": ["do_not_service"]} if include_do_not_service else None
+        return await make_api_request("GET", f"/customers/{customer_id}", params=params)
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             return {"error": f"Customer {customer_id} not found"}
@@ -135,8 +146,8 @@ async def get_customer(customer_id: str) -> dict:
 
 @mcp.tool()
 async def create_customer(
-    first_name: str,
-    last_name: str,
+    first_name: Optional[str] = None,
+    last_name: Optional[str] = None,
     email: Optional[str] = None,
     mobile_number: Optional[str] = None,
     home_number: Optional[str] = None,
@@ -146,53 +157,49 @@ async def create_customer(
     notifications_enabled: Optional[bool] = True,
     lead_source: Optional[str] = None,
     tags: Optional[List[str]] = None,
-    notes: Optional[str] = None
+    notes: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> dict:
     """
-    Create a new customer.
+    Create a customer after resolving possible existing accounts and confirming policy.
     
     Args:
-        first_name: Customer's first name (required)
-        last_name: Customer's last name (required)
+        first_name: Customer's first name
+        last_name: Customer's last name
         email: Customer's email address
         mobile_number: Customer's mobile phone number
         home_number: Customer's home phone number
         work_number: Customer's work phone number
         company_name: Company name for commercial customers
-        is_commercial: Whether this is a commercial customer (default: False)
+        is_commercial: Legacy input. Use company_name for business accounts.
         notifications_enabled: Whether notifications are enabled (default: True)
         lead_source: How the customer was acquired
         tags: List of tags to assign to the customer
         notes: Notes about the customer
+        operation_id: Stable host-supplied ID for this action when managed writes are enabled
     """
-    customer_data = {
-        "first_name": first_name,
-        "last_name": last_name
+    contacts = {
+        "first_name": first_name, "last_name": last_name, "email": email, "company": company_name,
+        "mobile_number": mobile_number, "home_number": home_number, "work_number": work_number,
     }
-    
-    # Add optional fields if provided
-    if email:
-        customer_data["email"] = email
-    if mobile_number:
-        customer_data["mobile_number"] = mobile_number
-    if home_number:
-        customer_data["home_number"] = home_number
-    if work_number:
-        customer_data["work_number"] = work_number
-    if company_name:
-        customer_data["company_name"] = company_name
-    if is_commercial is not None:
-        customer_data["is_commercial"] = is_commercial
-    if notifications_enabled is not None:
-        customer_data["notifications_enabled"] = notifications_enabled
-    if lead_source:
-        customer_data["lead_source"] = lead_source
-    if tags:
-        customer_data["tags"] = tags
-    if notes:
-        customer_data["notes"] = notes
-    
-    return await make_api_request("POST", "/customers", json=customer_data)
+    customer_data = {name: value for name, value in contacts.items() if value and value.strip()}
+    if not customer_data:
+        raise ToolError("A name, company, email, or phone number is required.")
+    if is_commercial and not customer_data.get("company"):
+        raise ToolError("Supply the company name for a business account.")
+    for name, value in (
+        ("notifications_enabled", notifications_enabled), ("lead_source", lead_source),
+        ("tags", tags), ("notes", notes),
+    ):
+        if value is not None:
+            customer_data[name] = value
+    result = await submit_intake_write(
+        "POST", "/customers", action="Customer creation", json_data=customer_data,
+        operation_id=operation_id, capability="customers.create_customer",
+    )
+    if not _object_id(result):
+        raise ToolError("Housecall Pro returned no customer ID. Search existing records before retrying.")
+    return result
 
 
 @mcp.tool()
@@ -261,14 +268,25 @@ async def update_customer(
 
 
 @mcp.tool()
-async def get_customer_addresses(customer_id: str) -> dict:
+async def get_customer_addresses(
+    customer_id: str,
+    page: Optional[int] = None,
+    page_size: Optional[int] = None,
+) -> dict:
     """
-    Get all addresses for a specific customer.
+    Get a page of saved addresses for a specific customer, including address types.
     
     Args:
         customer_id: The unique identifier for the customer
+        page: Page number to retrieve
+        page_size: Number of addresses on the page (maximum 200)
     """
-    return await make_api_request("GET", f"/customers/{customer_id}/addresses")
+    params = {}
+    if page is not None:
+        params["page"] = max(1, page)
+    if page_size is not None:
+        params["page_size"] = max(1, min(page_size, 200))
+    return await make_api_request("GET", f"/customers/{customer_id}/addresses", params=params)
 
 
 @mcp.tool()
@@ -300,10 +318,12 @@ async def create_customer_address(
     notes: Optional[str] = None,
     contact_name: Optional[str] = None,
     contact_phone: Optional[str] = None,
-    is_primary: Optional[bool] = False
+    is_primary: Optional[bool] = False,
+    street_line_2: Optional[str] = None,
+    operation_id: Optional[str] = None,
 ) -> dict:
     """
-    Create a new address for a customer.
+    Create a saved service address for a customer. Verify the saved property before using it.
     
     Args:
         customer_id: The unique identifier for the customer (required)
@@ -312,31 +332,45 @@ async def create_customer_address(
         state: State (required)
         zip: ZIP code (required)
         country: Country code (default: "US")
-        type: Address type (e.g., "service", "billing") (default: "service")
-        notes: Notes about the address
-        contact_name: Contact person at this address
-        contact_phone: Contact phone for this address
-        is_primary: Whether this is the primary address (default: False)
+        type: Expected service type. Billing creation is unsupported by this tool.
+        notes: Legacy field. Omit, as Housecall Pro does not support this field on address creation.
+        contact_name: Legacy field. Omit for address creation.
+        contact_phone: Legacy field. Omit for address creation.
+        is_primary: Legacy field. Housecall Pro manages the primary address.
+        street_line_2: Housecall Pro secondary street line for the unit or suite
+        operation_id: Stable host-supplied ID for this action when managed writes are enabled
     """
+    if type not in (None, "service") or any((notes, contact_name, contact_phone, is_primary)):
+        raise ToolError("Housecall Pro address creation cannot set billing, primary, notes, or contact fields.")
+    if not country:
+        raise ToolError("Provide the verified country for this service address.")
     address_data = {
         "street": street,
         "city": city,
         "state": state,
         "zip": zip,
         "country": country,
-        "type": type,
-        "is_primary": is_primary
     }
-    
-    # Add optional fields if provided
-    if notes:
-        address_data["notes"] = notes
-    if contact_name:
-        address_data["contact_name"] = contact_name
-    if contact_phone:
-        address_data["contact_phone"] = contact_phone
-    
-    return await make_api_request("POST", f"/customers/{customer_id}/addresses", json=address_data)
+    if street_line_2 is not None:
+        address_data["street_line_2"] = street_line_2
+
+    result = await submit_intake_write(
+        "POST", f"/customers/{customer_id}/addresses", action="Service address creation",
+        json_data=address_data, operation_id=operation_id,
+        capability="customers.create_customer_address", target_id=customer_id,
+    )
+    address_id = _object_id(result)
+    if not address_id:
+        raise ToolError("Housecall Pro returned no address ID. List saved addresses before retrying.")
+    if result.get("type") != "service" or any(
+        not isinstance(result.get(field), str)
+        or result[field].strip().casefold() != value.strip().casefold()
+        for field, value in address_data.items()
+    ):
+        raise ToolError(
+            f"Housecall Pro returned address {address_id}. Verify the saved service address before use or retry."
+        )
+    return result
 
 
 # Run the server

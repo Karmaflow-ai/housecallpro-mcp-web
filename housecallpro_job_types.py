@@ -12,13 +12,13 @@ import json
 
 import httpx
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 # Load environment variables
 load_dotenv()
 
-# FastMCP server
-mcp = FastMCP("Housecall Pro Job Types")
+# MCPServer server
+mcp = MCPServer("Housecall Pro Job Types")
 
 # Configuration
 API_KEY = os.getenv("HOUSECALL_PRO_API_KEY")

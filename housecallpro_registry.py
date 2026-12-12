@@ -2,60 +2,39 @@
 
 from __future__ import annotations
 
-import functools
 import importlib
+from dataclasses import replace
 from types import ModuleType
 from typing import Mapping
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.utilities.func_metadata import FuncMetadata
+from mcp.server.mcpserver import MCPServer
 
 from housecallpro_auth import build_authorization_headers
 
 
-def _ensure_raw_argument_support() -> None:
-    """Patch FastMCP to unwrap `raw_arguments` payloads before validation."""
-    if getattr(FuncMetadata.call_fn_with_arg_validation, "_housecallpro_raw_args_patch", False):
-        return
-
-    original_call_fn = FuncMetadata.call_fn_with_arg_validation
-
-    @functools.wraps(original_call_fn)
-    def patched_call_fn_with_raw_support(
-        self,
-        fn,
-        fn_is_async,
-        arguments_to_validate,
-        arguments_to_pass_directly,
-    ):
-        if isinstance(arguments_to_validate, dict) and "raw_arguments" in arguments_to_validate:
-            raw_arguments = arguments_to_validate.get("raw_arguments") or {}
-            remaining_arguments = {k: v for k, v in arguments_to_validate.items() if k != "raw_arguments"}
-            if isinstance(raw_arguments, dict):
-                merged_arguments = dict(raw_arguments)
-                merged_arguments.update(remaining_arguments)
-                arguments_to_validate = merged_arguments
-            else:
-                arguments_to_validate = remaining_arguments
-        return original_call_fn(self, fn, fn_is_async, arguments_to_validate, arguments_to_pass_directly)
-
-    setattr(patched_call_fn_with_raw_support, "_housecallpro_raw_args_patch", True)
-    FuncMetadata.call_fn_with_arg_validation = patched_call_fn_with_raw_support  # type: ignore[method-assign]
-
-
-_ensure_raw_argument_support()
+async def unwrap_tool_arguments(ctx, call_next):
+    """Accept the legacy raw_arguments wrapper before MCP validates tool input."""
+    if ctx.method == "tools/call" and ctx.params is not None:
+        arguments = ctx.params.get("arguments")
+        if isinstance(arguments, dict) and "raw_arguments" in arguments:
+            unwrapped = dict(arguments)
+            raw = unwrapped.pop("raw_arguments")
+            if isinstance(raw, dict):
+                unwrapped = {**raw, **unwrapped}
+            ctx = replace(ctx, params={**ctx.params, "arguments": unwrapped})
+    return await call_next(ctx)
 
 
 class ModuleRegistrationError(RuntimeError):
     """Raised when a module cannot be registered with the unified MCP server."""
 
 
-def _get_module_mcp(module: ModuleType) -> FastMCP:
-    """Return the FastMCP instance defined in a module."""
+def _get_module_mcp(module: ModuleType) -> MCPServer:
+    """Return the MCPServer instance defined in a module."""
     mcp = getattr(module, "mcp", None)
     if mcp is None:
         raise ModuleRegistrationError(
-            f"Module '{module.__name__}' does not expose an 'mcp' FastMCP instance."
+            f"Module '{module.__name__}' does not expose an 'mcp' MCPServer instance."
         )
     return mcp
 
@@ -70,7 +49,7 @@ def _prepare_module(module: ModuleType) -> None:
         setattr(module, "get_headers", dynamic_get_headers)
 
 
-def register_namespace_tools(server: FastMCP, module_name: str, namespace: str) -> int:
+def register_namespace_tools(server: MCPServer, module_name: str, namespace: str) -> int:
     """Register all tools from a module under a namespace on the unified server."""
     module = importlib.import_module(module_name)
     _prepare_module(module)
@@ -96,11 +75,11 @@ def register_namespace_tools(server: FastMCP, module_name: str, namespace: str) 
     return registered
 
 
-def register_modules(server: FastMCP, modules: Mapping[str, str]) -> int:
+def register_modules(server: MCPServer, modules: Mapping[str, str]) -> int:
     """Register tools from all modules in the mapping.
 
     Args:
-        server: The unified FastMCP server instance.
+        server: The unified MCPServer server instance.
         modules: Mapping of module import paths to their namespace prefixes.
 
     Returns:
