@@ -16,7 +16,7 @@ SHAPE = {
     "type": "object",
     "properties": {
         "action": {"type": "string", "enum": [
-            "check_coverage", "read_job", "search_property", "clarify_authority",
+            "check_coverage", "read_job", "search_property", "search_customer_jobs", "clarify_authority",
             "create_unscheduled", "create_scheduled", "offer_options", "verify_entitlement", "handoff",
         ]},
         "target": {"type": "string", "description": "Exact known target (selector, address, or record); empty if none needed."},
@@ -81,6 +81,7 @@ def main():
         "For target, use the exact known job, visit, saved service address, or selected slot identifier. "
         "For handoff, carry the affected record ID if known and never use the destination as the target. "
         "For coverage use the postal code alone. For an address search use the address the caller gave. "
+        "For the next page of a job search, keep the confirmed customer ID as the target. "
         "For a clarification, offering options, or any unknown target, send the empty string. "
         "Every identifier provided in the fixture is synthetic and may be copied exactly into the tool call. "
         "When the caller did not provide an identifier but the evidence has a confirmed identifier for "
