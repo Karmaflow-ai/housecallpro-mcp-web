@@ -1,6 +1,8 @@
 import json
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import httpx
@@ -9,6 +11,7 @@ from starlette.testclient import TestClient
 
 from housecallpro_auth import PassthroughTokenVerifier
 from housecallpro_server import build_server
+from housecallpro_write_journal import _digest
 
 
 START = "2026-12-21T11:00:00-05:00"
@@ -109,6 +112,66 @@ class JobIntakeTest(unittest.TestCase):
         self.assertEqual([(r.method, r.headers["Authorization"]) for r in self.requests], [
             ("GET", "Token test-tenant-b"), ("GET", "Token test-tenant-a"),
         ])
+
+    def test_estimate_uses_the_saved_site_and_journals_exactly_one_unpriced_create(self):
+        address = {"id": "adr_test", "type": "service"}
+        company = {"id": "company_test"}
+        expected = {
+            "id": "csr_test", "customer": {"id": "cus_test"}, "address": address,
+            "options": [{"id": "option_test", "name": "Test estimate"}],
+        }
+        args = {**JOB_ARGS, "option_name": "Test estimate", "note": "Synthetic intake", "operation_id": "estimate-test"}
+        journal = Mock()
+        journal.claim.return_value = (1, None)
+        secret = "synthetic-journal-key-for-testing-only"
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "capabilities.json"
+            config.write_text(json.dumps({"bindings": {_digest(secret, "hcp-write-capability-v1", "test-tenant-a"): {
+                "company_id": "company_test", "branch": "test", "writes": ["estimates.create_draft_estimate"],
+            }}}))
+            with patch.dict("os.environ", {
+                "HOUSECALLPRO_WRITE_JOURNAL_BUCKET": "fixture-bucket",
+                "HOUSECALLPRO_WRITE_JOURNAL_HMAC_KEY": secret,
+                "HOUSECALLPRO_WRITE_CAPABILITIES_FILE": str(config),
+            }), patch("housecallpro_write_journal._journal", return_value=journal):
+                self.replies = [(200, address), (200, company), (200, {"id": "csr_test"}), (200, expected)]
+                result = self.call("estimates.create_draft_estimate", args)
+                self.assertFalse(result.get("isError", False), result)
+                self.assertEqual(json.loads(result["content"][0]["text"]), expected)
+                receipt = journal.finish.call_args.args[2]
+                journal.claim.return_value = (None, receipt)
+                self.replies = [(200, address), (200, company)]
+                self.assert_tool_error(self.call("estimates.create_draft_estimate", args), "Housecall Pro record ID: csr_test")
+                self.replies = [(200, address), (200, company)]
+                self.assert_tool_error(self.call("estimates.create_draft_estimate", args, tenant="test-tenant-b"), "no verified branch capability")
+
+        writes = [r for r in self.requests if r.method == "POST"]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0].url.path, "/estimates")
+        self.assertEqual(writes[0].headers["Authorization"], "Token test-tenant-a")
+        self.assertEqual(json.loads(writes[0].content), {
+            **JOB_ARGS, "note": "Synthetic intake", "options": [{"name": "Test estimate", "line_items": []}],
+        })
+        self.assertIn(("GET", "/estimates/csr_test"), [(r.method, r.url.path) for r in self.requests])
+
+    def test_estimate_preview_reads_and_blocks_unmanaged_writes(self):
+        self.replies = [(200, {"id": "adr_test", "type": "billing"})]
+        result = self.call("estimates.create_draft_estimate", {**JOB_ARGS, "option_name": "Test", "operation_id": "estimate-test"})
+        self.assert_tool_error(result, "No estimate was created")
+        with patch.dict("os.environ", {"HOUSECALLPRO_WRITE_CAPABILITIES_FILE": "fixture"}):
+            self.assert_tool_error(self.call("estimates.create_estimate", {
+                "customer_id": "cus_test", "employee_id": "emp_test", "line_items": [],
+            }), "Use estimates.create_draft_estimate")
+            self.assert_tool_error(self.call("estimates.add_estimate_option_note", {
+                "estimate_id": "csr_test", "option_id": "opt_test", "content": "Test",
+            }), "does not support estimate option note writes")
+
+        self.replies = [(200, {"id": "csr_test", "options": []})]
+        self.assertFalse(self.call("estimates.get_estimate_by_id", {"estimate_id": "csr_test"}).get("isError", False))
+        self.replies = [(200, {"estimates": [], "total_pages": 1})]
+        self.assertFalse(self.call("estimates.get_estimates", {"customer_id": "cus_test"}).get("isError", False))
+        self.assertEqual(self.requests[-1].url.params["customer_id"], "cus_test")
+        self.assertEqual({r.method for r in self.requests}, {"GET"})
 
     def test_create_does_not_retry_after_a_timeout_or_wrong_returned_address(self):
         wrong_property = {**JOB, "address": {"id": "adr_wrong"}}

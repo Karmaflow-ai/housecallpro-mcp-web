@@ -9,10 +9,14 @@ including CRUD operations for estimates.
 import os
 from typing import Optional, Dict, Any, List
 import json
+from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from housecallpro_jobs import _intake_request, _object_id, submit_intake_write
 
 # Load environment variables
 load_dotenv()
@@ -58,7 +62,7 @@ def make_api_request(method: str, endpoint: str, **kwargs) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def get_estimates(
+async def get_estimates(
     page: Optional[int] = 1,
     page_size: Optional[int] = 50,
     customer_id: Optional[str] = None,
@@ -79,8 +83,8 @@ def get_estimates(
         JSON string containing the estimates data
     """
     params = {
-        "page": page,
-        "page_size": min(page_size, 200)  # API max is 200
+        "page": page if page is not None else 1,
+        "page_size": min(page_size if page_size is not None else 50, 200)
     }
     
     if customer_id:
@@ -90,7 +94,85 @@ def get_estimates(
     if end_date:
         params["end_date"] = end_date
     
-    result = make_api_request("GET", "estimates", params=params)
+    result = await _intake_request("GET", "/estimates", action="Estimate list", params=params)
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
+async def get_estimate_by_id(estimate_id: str) -> str:
+    """Read the exact Housecall Pro estimate, including its saved options."""
+    endpoint = f"/estimates/{quote(estimate_id, safe='')}"
+    result = await _intake_request("GET", endpoint, action="Estimate lookup")
+    if _object_id(result) != estimate_id:
+        raise ToolError("Housecall Pro did not verify the requested estimate ID.")
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
+async def create_draft_estimate(
+    customer_id: str,
+    address_id: str,
+    option_name: str,
+    operation_id: str,
+    note: Optional[str] = None,
+) -> str:
+    """Create an unscheduled estimate with one unpriced option at a verified service address.
+
+    This action requests estimate creation only. Housecall Pro controls the saved status.
+    Use the returned estimate ID to verify the saved record. Reconcile an uncertain
+    result using that ID or the verified customer's estimate list before another write.
+
+    Args:
+        customer_id: Confirmed Housecall Pro customer ID.
+        address_id: Confirmed saved service address ID for this customer.
+        option_name: Name of the initial unpriced estimate option.
+        operation_id: Stable host-supplied ID for this estimate creation.
+        note: Optional permitted scope summary for the estimate.
+    """
+    if not customer_id.strip() or not address_id.strip() or not option_name.strip():
+        raise ToolError("A customer ID, saved service address ID, and option name are required.")
+    customer = quote(customer_id, safe="")
+    address = quote(address_id, safe="")
+    service_address = await _intake_request(
+        "GET", f"/customers/{customer}/addresses/{address}", action="Estimate service address lookup"
+    )
+    if _object_id(service_address) != address_id or service_address.get("type") != "service":
+        raise ToolError("Housecall Pro did not confirm this customer's saved service address. No estimate was created.")
+
+    payload = {
+        "customer_id": customer_id,
+        "address_id": address_id,
+        "options": [{"name": option_name, "line_items": []}],
+    }
+    if note is not None:
+        payload["note"] = note
+
+    result = await submit_intake_write(
+        "POST", "/estimates", action="Draft estimate creation", json_data=payload,
+        operation_id=operation_id, capability="estimates.create_draft_estimate",
+    )
+    estimate_id = _object_id(result)
+    if not estimate_id:
+        raise ToolError("Estimate creation outcome unknown. Housecall Pro returned no estimate ID. Reconcile before retrying.")
+
+    def matches(record):
+        return (
+            _object_id(record) == estimate_id
+            and (record.get("customer_id") or _object_id(record.get("customer"))) == customer_id
+            and (record.get("address_id") or _object_id(record.get("address"))) == address_id
+            and any(_object_id(option) and option.get("name") == option_name for option in record.get("options") or [])
+        )
+
+    if not matches(result):
+        try:
+            saved = await _intake_request(
+                "GET", f"/estimates/{quote(estimate_id, safe='')}", action="Created estimate lookup"
+            )
+        except ToolError as exc:
+            raise ToolError(f"Estimate {estimate_id} was created. Read-back failed. Reconcile it before retrying.") from exc
+        if not matches(saved):
+            raise ToolError(f"Estimate {estimate_id} was created. Its customer, saved address, or option was not confirmed. Reconcile it before retrying.")
+        result = saved
     return json.dumps(result, indent=2)
 
 
@@ -115,6 +197,8 @@ def create_estimate(
     Returns:
         JSON string containing the created estimate data
     """
+    if os.getenv("HOUSECALLPRO_WRITE_CAPABILITIES_FILE"):
+        raise ToolError("Use estimates.create_draft_estimate for this managed connection.")
     data = {
         "customer_id": customer_id,
         "employee_id": employee_id,
@@ -147,6 +231,8 @@ def add_estimate_option_note(
     Returns:
         JSON string containing the created note with id and content
     """
+    if os.getenv("HOUSECALLPRO_WRITE_CAPABILITIES_FILE"):
+        raise ToolError("This managed connection does not support estimate option note writes.")
     data = {
         "content": content
     }
