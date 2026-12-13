@@ -14,6 +14,6 @@ For generated tool names, find the Housecall Pro tool in the function descriptio
 4. **Take the requested action.** For an authorized known job, read that job directly. For new work, check the customer's relevant jobs including unscheduled work before creating anything. Follow the [job write workflow](references/job-writes.md) for creation, visit changes, and notes. Honor account holds and branch rules supplied by the organization. When the request and intent are clear and all prerequisites are met, carry out the permitted routine write.
 5. **Report what happened.** Distinguish intake, job creation, scheduling, assignment, dispatch, and notification. Read any partial write back by job ID and reconcile uncertainty before repeating a write. State the confirmed result and next step.
 
-Use the [decision guide](references/decision-guide.md) for conflicting evidence, multiple roles or properties, return work, and alternative service workflows. Consult [tenant policy guidance](references/tenant-policy.md) when policy or tool capabilities affect the next action.
+Use the [decision guide](references/decision-guide.md) for conflicting evidence, multiple roles or properties, existing estimates, return work, and alternative service workflows. Consult [tenant policy guidance](references/tenant-policy.md) when policy or tool capabilities affect the next action.
 
 For an address match, use the bundled script with the [address matcher contract](references/decision-guide.md#run-the-address-matcher). On a unique match, use the saved address ID exactly as returned.

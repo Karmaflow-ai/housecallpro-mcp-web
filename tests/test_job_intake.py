@@ -173,6 +173,33 @@ class JobIntakeTest(unittest.TestCase):
         self.assertEqual(self.requests[-1].url.params["customer_id"], "cus_test")
         self.assertEqual({r.method for r in self.requests}, {"GET"})
 
+    def test_estimate_option_reads_preserve_line_items_and_pagination(self):
+        name = "estimates.get_estimate_option_line_items"
+        args = {"estimate_id": "csr_test", "option_id": "est_test", "page": 2, "page_size": 5}
+        saved = {"page": 2, "page_size": 5, "total_pages": 2, "total_items": 6,
+                 "line_items": [{"id": "li_test", "kind": "labor", "quantity": 1, "unit_price": 17400}]}
+        self.replies = [(200, saved)]
+        result = self.call(name, args)
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(json.loads(result["content"][0]["text"]), saved)
+        request = self.requests[-1]
+        self.assertEqual((request.method, request.url.path), ("GET", "/estimates/csr_test/options/est_test/line_items"))
+        self.assertEqual(dict(request.url.params), {"page": "2", "page_size": "5"})
+        self.assertEqual(request.headers["Authorization"], "Token test-tenant-a")
+
+    def test_estimate_option_empty_items_are_distinct_from_unverified_items(self):
+        name = "estimates.get_estimate_option_line_items"
+        args = {"estimate_id": "csr_test", "option_id": "est_test"}
+        self.replies = [(200, {"line_items": [], "total_items": 0})]
+        result = self.call(name, args)
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(json.loads(result["content"][0]["text"])["line_items"], [])
+
+        self.replies = [(200, {"total_items": 0})]
+        self.assert_tool_error(self.call(name, args), "did not return a line item list")
+        self.replies = [(404, {})]
+        self.assert_tool_error(self.call(name, args), "HTTP 404")
+
     def test_create_does_not_retry_after_a_timeout_or_wrong_returned_address(self):
         wrong_property = {**JOB, "address": {"id": "adr_wrong"}}
         self.replies = [

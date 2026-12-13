@@ -100,11 +100,46 @@ async def get_estimates(
 
 @mcp.tool()
 async def get_estimate_by_id(estimate_id: str) -> str:
-    """Read the exact Housecall Pro estimate, including its saved options."""
+    """Read the estimate by API ID, including its saved options and approval statuses.
+
+    Use get_estimate_option_line_items for the items saved on a specific option.
+    """
     endpoint = f"/estimates/{quote(estimate_id, safe='')}"
     result = await _intake_request("GET", endpoint, action="Estimate lookup")
     if _object_id(result) != estimate_id:
         raise ToolError("Housecall Pro did not verify the requested estimate ID.")
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
+async def get_estimate_option_line_items(
+    estimate_id: str,
+    option_id: str,
+    page: int = 1,
+    page_size: int = 10,
+) -> str:
+    """List saved line items for one estimate option with Housecall Pro pagination.
+
+    Args:
+        estimate_id: Estimate API ID from Housecall Pro estimate lookup.
+        option_id: Saved option ID from that estimate's options.
+        page: Page to read (starts at 1).
+        page_size: Maximum number of items to request on this page.
+    """
+    for record_id in (estimate_id, option_id):
+        if not record_id.strip() or record_id in (".", ".."):
+            raise ToolError("Provide the estimate and option API IDs from Housecall Pro.")
+    if page < 1 or page_size < 1:
+        raise ToolError("Page and page size must be positive.")
+
+    estimate = quote(estimate_id, safe="")
+    option = quote(option_id, safe="")
+    result = await _intake_request(
+        "GET", f"/estimates/{estimate}/options/{option}/line_items",
+        action="Estimate option line item lookup", params={"page": page, "page_size": page_size},
+    )
+    if not isinstance(result, dict) or not isinstance(result.get("line_items"), list):
+        raise ToolError("Housecall Pro did not return a line item list for this option.")
     return json.dumps(result, indent=2)
 
 

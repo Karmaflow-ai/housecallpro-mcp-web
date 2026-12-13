@@ -6,6 +6,7 @@ Use the workspace's trusted configuration for the requested service, branch, and
 - **Service and routing.** Service scope, territory and exceptions, account holds, urgent routing, and authorized handoff. Identify the trusted pricing, warranty, or membership source when applicable.
 - **Property.** Supported phone format, branch or location mapping, and which Google Maps or Places tools may receive the minimum required address fields.
 - **Capacity.** Scheduling authority, local timezone, job duration, qualified staff, booking rules, and appointment, arrival-window, or callback commitments.
+- **Estimates.** Which services use estimates, who can view them, when the agent may create drafts, the source of customer prices, and the handoff for delivery or approval. Enable the estimate tools needed for those workflows on each agent.
 - **Writes and communication.** Enabled actions, permitted job note content, and assignment, dispatch, and notification rules.
 
 Check that a configured tool is available before relying on it. Send only the address fields needed for address validation. A Google Place ID can identify a location, while a Housecall Pro address ID identifies the customer's service address record.
