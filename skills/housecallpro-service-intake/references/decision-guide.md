@@ -41,6 +41,14 @@ Use `estimates.get_estimate_by_id` when you have the Housecall Pro API ID. Other
 - For authorized pricing reads, use the saved quantities, unit prices, row amounts, and option total in their verified currency and units. Leave tax, discounts, gratuity, and the option total separate. Use the provider's saved total for the estimate. Resolve a discrepancy before quoting a price, and verify a percentage from the provider before stating it. A zero total on an unpriced option does not establish that work is free.
 - Use the estimate number for customer reference. Keep the estimate and option API IDs distinct. Share an estimate link only when the provider supplies it or the approved workflow verifies it. Apply tenant policy to price details, internal notes, and costs.
 
+## Before creating an estimate
+
+After verifying the customer and saved service property, use `estimates.get_estimates` filtered to the customer and check the relevant pages. Compare the property, requested work or equipment, and saved options. Read details or line items for plausible matches when the listing leaves scope unclear. Include unscheduled estimates and review option approval separately. A shared address or a similar option name alone leaves the match unresolved.
+
+- Continue with an existing estimate when it already covers the request and the tenant's workflow allows it. Follow tenant policy for revisions, additional options, and expired estimates. Ask one targeted question or use the configured handoff when the scope or legacy property match is ambiguous.
+- Create a new draft when the request is distinct or an authorized replacement is needed, the existing-estimate check is complete, and the tenant permits creation. If the check fails or is incomplete, reconcile the relevant records before creating.
+- After an uncertain create, read the returned estimate ID or search the verified customer's estimates to reconcile the outcome. Reuse the host's operation ID for the same write. A new operation ID is for a distinct authorized action.
+
 ## When only part can proceed
 
 An empty search in one provider branch says nothing about another. Resolve branch scope before creating records. If a reschedule is blocked, preserve the existing visit. Never create a replacement job to bypass a restriction.
