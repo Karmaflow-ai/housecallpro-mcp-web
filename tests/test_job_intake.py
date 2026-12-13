@@ -188,7 +188,11 @@ class JobIntakeTest(unittest.TestCase):
                 self.replies = [(200, saved)]
                 result = self.call(name, {**args, "page": page})
                 self.assertFalse(result.get("isError"), result)
-                self.assertEqual(json.loads(result["content"][0]["text"]), saved)
+                received = json.loads(result["content"][0]["text"])
+                self.assertIsNone(received.pop("pricing")["currency_code"])
+                for item in received["line_items"]:
+                    item.pop("pricing")
+                self.assertEqual(received, saved)
                 request = self.requests[-1]
                 self.assertEqual((request.method, request.url.path), ("GET", "/estimates/csr_test/options/est_test/line_items"))
                 self.assertEqual(dict(request.url.params), {"page": str(page), "page_size": "3"})
@@ -206,12 +210,65 @@ class JobIntakeTest(unittest.TestCase):
         self.replies = [(200, tax_only)]
         result = self.call(name, args)
         self.assertFalse(result.get("isError"), result)
-        self.assertEqual(json.loads(result["content"][0]["text"]), tax_only)
+        received = json.loads(result["content"][0]["text"])
+        row = received["line_items"][0]
+        self.assertEqual(row["kind"], "tax")
+        self.assertEqual(row["pricing"]["signed_amount_major"], "0.00")
+        self.assertIsNone(row["pricing"]["unit_price_major"])
 
         self.replies = [(200, {"total_items": 0})]
         self.assert_tool_error(self.call(name, args), "did not return a line item list")
         self.replies = [(404, {})]
         self.assert_tool_error(self.call(name, args), "HTTP 404")
+
+    def test_estimate_prices_use_major_units_and_signed_discount_amounts(self):
+        estimate = {"id": "csr_test", "company_id": "company_test", "options": [{"id": "est_test", "total_amount": 22371}]}
+        rows = [
+            {"kind": "labor", "quantity": 2, "unit_price": 8525, "amount": 17050},
+            {"kind": "materials", "quantity": 3, "unit_price": 1249, "amount": 3747},
+            {"kind": "fixed discount", "quantity": 1, "unit_price": 1000, "amount": 1000},
+            {"kind": "tax", "quantity": 1, "unit_price": 2574, "amount": 2574},
+        ]
+        with patch.dict("os.environ", {"HOUSECALLPRO_ESTIMATE_CURRENCIES": '{"company_test":"CAD"}'}):
+            self.replies = [(200, estimate)]
+            result = self.call("estimates.get_estimate_by_id", {"estimate_id": "csr_test"})
+            option = json.loads(result["content"][0]["text"])["options"][0]
+            self.assertEqual(option["total_amount"], 22371)
+            self.assertEqual(option["pricing"], {
+                "total_amount_major": "223.71", "currency_code": "CAD", "currency_source": "company_configuration",
+            })
+            self.replies = [(200, {"line_items": rows}), (200, estimate)]
+            result = self.call("estimates.get_estimate_option_line_items", {"estimate_id": "csr_test", "option_id": "est_test"})
+            page = json.loads(result["content"][0]["text"])
+            self.assertEqual(page["pricing"], {"currency_code": "CAD", "currency_source": "company_configuration"})
+            expected = [("85.25", "170.50", False), ("12.49", "37.47", False), ("10.00", "-10.00", True),
+                        (None, "25.74", False)]
+            self.assertEqual([(row["pricing"]["unit_price_major"], row["pricing"]["signed_amount_major"],
+                               row["pricing"]["is_discount"]) for row in page["line_items"]], expected)
+            self.assertEqual(page["line_items"][2]["amount"], 1000)
+            self.assertEqual({request.method for request in self.requests}, {"GET"})
+
+    def test_estimate_currency_respects_provider_and_company_scope(self):
+        option = {"id": "est_test", "total_amount": 1234}
+        estimates = [
+            {"id": "csr_cad", "company_id": "company_cad", "options": [option]},
+            {"id": "csr_eur", "company_id": "company_other", "currency": "EUR", "options": [option]},
+            {"id": "csr_unknown", "company_id": "company_other", "address": {"country": "US"}, "options": [option]},
+        ]
+        with patch.dict("os.environ", {"HOUSECALLPRO_ESTIMATE_CURRENCIES": '{"company_cad":"CAD"}'}):
+            self.replies = [(200, {"estimates": estimates})]
+            result = self.call("estimates.get_estimates", {"customer_id": "cus_test"})
+            listed = json.loads(result["content"][0]["text"])["estimates"]
+            self.assertEqual([value["options"][0]["pricing"]["currency_code"] for value in listed], ["CAD", "EUR", None])
+
+            self.replies = [(200, {"line_items": [{"kind": "percent discount", "unit_price": 10, "amount": 123}]}),
+                            (200, estimates[2])]
+            result = self.call("estimates.get_estimate_option_line_items", {"estimate_id": "csr_unknown", "option_id": "est_test"})
+            page = json.loads(result["content"][0]["text"])
+            self.assertIsNone(page["pricing"]["currency_code"])
+            self.assertEqual(page["line_items"][0]["pricing"], {
+                "unit_price_major": None, "signed_amount_major": "-1.23", "is_discount": True,
+            })
 
     def test_create_does_not_retry_after_a_timeout_or_wrong_returned_address(self):
         wrong_property = {**JOB, "address": {"id": "adr_wrong"}}

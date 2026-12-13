@@ -6,9 +6,11 @@ This server provides estimate management functionality for Housecall Pro,
 including CRUD operations for estimates.
 """
 
-import os
-from typing import Optional, Dict, Any, List
 import json
+import os
+import re
+from decimal import Decimal
+from typing import Optional, Dict, Any, List
 from urllib.parse import quote
 
 import httpx
@@ -61,6 +63,70 @@ def make_api_request(method: str, endpoint: str, **kwargs) -> Dict[str, Any]:
         return json.dumps({"error": f"Request failed: {str(e)}"}, indent=2)
 
 
+def _currency_code(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{3}", value):
+        return value.upper()
+    return None
+
+
+def _company_currencies():
+    try:
+        currencies = json.loads(os.getenv("HOUSECALLPRO_ESTIMATE_CURRENCIES", "{}"))
+    except ValueError as exc:
+        raise ToolError("Housecall Pro estimate currency configuration is invalid.") from exc
+    if not isinstance(currencies, dict) or any(not _currency_code(code) for code in currencies.values()):
+        raise ToolError("Housecall Pro estimate currency configuration must map company IDs to currency codes.")
+    return currencies
+
+
+def _currency_metadata(record, fallback=None):
+    code = _currency_code(record.get("currency_code")) or _currency_code(record.get("currency"))
+    if code:
+        return {"currency_code": code, "currency_source": "housecall_pro"}
+    return fallback or {"currency_code": None, "currency_source": "unverified"}
+
+
+def _major_amount(value, *, deduction=False):
+    if type(value) not in (int, float):
+        return None
+    amount = Decimal(str(value))
+    if not amount.is_finite():
+        return None
+    if deduction and amount:
+        amount = -abs(amount)
+    # Housecall Pro stores these estimate fields in hundredths of the currency unit.
+    return format(amount.scaleb(-2), "f")
+
+
+def _estimate_with_pricing(estimate, currencies):
+    if not isinstance(estimate, dict) or not isinstance(estimate.get("options"), list):
+        return estimate
+    company_id = estimate.get("company_id")
+    company_code = _currency_code(currencies.get(company_id)) if isinstance(company_id, str) else None
+    fallback = {"currency_code": company_code, "currency_source": "company_configuration"} if company_code else None
+    currency = _currency_metadata(estimate, fallback)
+    return {**estimate, "options": [
+        {**option, "pricing": {
+            **_currency_metadata(option, currency),
+            "total_amount_major": _major_amount(option.get("total_amount")),
+        }} if isinstance(option, dict) else option
+        for option in estimate["options"]
+    ]}
+
+
+def _line_item_with_pricing(item):
+    if not isinstance(item, dict):
+        return item
+    kind = item.get("kind")
+    deduction = kind in ("fixed discount", "percent discount")
+    return {**item, "pricing": {
+        # Tax and percentage discount rows are adjustments rather than priced units.
+        "unit_price_major": None if kind in ("tax", "percent discount") else _major_amount(item.get("unit_price")),
+        "signed_amount_major": _major_amount(item.get("amount"), deduction=deduction),
+        "is_discount": deduction,
+    }}
+
+
 @mcp.tool()
 async def get_estimates(
     page: Optional[int] = 1,
@@ -70,7 +136,8 @@ async def get_estimates(
     end_date: Optional[str] = None
 ) -> str:
     """
-    Retrieve estimates from Housecall Pro.
+    Retrieve estimates from Housecall Pro. Use each option's pricing.total_amount_major
+    and currency_code for display. Raw total_amount is in hundredths of the currency unit.
     
     Args:
         page: Page number for pagination (default: 1)
@@ -95,6 +162,9 @@ async def get_estimates(
         params["end_date"] = end_date
     
     result = await _intake_request("GET", "/estimates", action="Estimate list", params=params)
+    if isinstance(result, dict) and isinstance(result.get("estimates"), list):
+        currencies = _company_currencies()
+        result = {**result, "estimates": [_estimate_with_pricing(estimate, currencies) for estimate in result["estimates"]]}
     return json.dumps(result, indent=2)
 
 
@@ -102,13 +172,15 @@ async def get_estimates(
 async def get_estimate_by_id(estimate_id: str) -> str:
     """Read the estimate by API ID, including its saved options and approval statuses.
 
+    Use option pricing.total_amount_major and currency_code for display. The pricing
+    total is already converted. Raw total_amount is in hundredths of the currency unit.
     Use get_estimate_option_line_items for the items saved on a specific option.
     """
     endpoint = f"/estimates/{quote(estimate_id, safe='')}"
     result = await _intake_request("GET", endpoint, action="Estimate lookup")
     if _object_id(result) != estimate_id:
         raise ToolError("Housecall Pro did not verify the requested estimate ID.")
-    return json.dumps(result, indent=2)
+    return json.dumps(_estimate_with_pricing(result, _company_currencies()), indent=2)
 
 
 @mcp.tool()
@@ -122,6 +194,10 @@ async def get_estimate_option_line_items(
 
     Housecall Pro can return tax and discount rows alongside service and material
     rows. Use each row's kind to interpret it. Pagination counts all returned rows.
+    For display, use each row's already-converted pricing.unit_price_major and
+    pricing.signed_amount_major, along with the page's pricing.currency_code. The raw
+    unit_price and amount fields are provider values. An unset currency code leaves
+    the currency unverified. Report a rate only if supplied.
 
     Args:
         estimate_id: Estimate API ID from Housecall Pro estimate lookup.
@@ -143,7 +219,25 @@ async def get_estimate_option_line_items(
     )
     if not isinstance(result, dict) or not isinstance(result.get("line_items"), list):
         raise ToolError("Housecall Pro did not return a line item list for this option.")
-    return json.dumps(result, indent=2)
+
+    currency = _currency_metadata(result)
+    currencies = _company_currencies()
+    if not currency["currency_code"] and currencies:
+        # The line-item page has no company ID. Read the parent to scope configured currency.
+        try:
+            saved = await _intake_request("GET", f"/estimates/{estimate}", action="Estimate currency lookup")
+        except ToolError:
+            saved = {}
+        if _object_id(saved) == estimate_id and isinstance(saved.get("options"), list):
+            for saved_option in _estimate_with_pricing(saved, currencies)["options"]:
+                if _object_id(saved_option) == option_id:
+                    currency = {key: saved_option["pricing"][key] for key in currency}
+                    break
+    return json.dumps({
+        **result,
+        "pricing": currency,
+        "line_items": [_line_item_with_pricing(item) for item in result["line_items"]],
+    }, indent=2)
 
 
 @mcp.tool()

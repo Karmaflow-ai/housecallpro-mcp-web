@@ -11,6 +11,8 @@ Use the workspace's trusted configuration for the requested service, branch, and
 
 Check that a configured tool is available before relying on it. Send only the address fields needed for address validation. A Google Place ID can identify a location, while a Housecall Pro address ID identifies the customer's service address record.
 
+If Housecall Pro omits currency on estimates, configure `HOUSECALLPRO_ESTIMATE_CURRENCIES` on the MCP service as a JSON object mapping verified Housecall Pro company IDs to their billing currency codes. Use an authoritative billing setting or tenant policy to verify the code. Currency stays unspecified for companies without a verified code.
+
 When setting up a tenant, verify its connection supports each planned write. Housecall Pro documents application API key or user OAuth for whole-job schedule changes and dispatch, and company API key or user OAuth for appointment changes. Housecall Pro controls these permissions independently of the agent's enabled tools.
 
 If Housecall Pro's account hold is part of eligibility, request `include_do_not_service: true` on the customer search or direct customer read. An omitted value is unknown. Handle an active hold using the configured policy.
