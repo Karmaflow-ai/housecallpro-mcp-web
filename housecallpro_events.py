@@ -11,13 +11,13 @@ from typing import Optional, Dict, Any, List
 
 import httpx
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 # Load environment variables
 load_dotenv()
 
-# FastMCP server
-mcp = FastMCP("Housecall Pro Events")
+# MCPServer server
+mcp = MCPServer("Housecall Pro Events")
 
 # Configuration
 API_KEY = os.getenv("HOUSECALL_PRO_API_KEY")

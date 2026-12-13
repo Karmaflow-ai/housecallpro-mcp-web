@@ -122,6 +122,10 @@ More advanced options, such as storing secrets in environments or exporting a co
 4. Verify connectivity with the `mcp` CLI or your MCP-capable agent.
 5. Monitor logs for rate limits and errors from the Housecall Pro API.
 
+For the Service Intake Skill, see the [onboarding runbook](docs/intake-onboarding.md)
+for service and branch setup, connector write capabilities, the managed write
+journal, and synthetic evaluation.
+
 ## Development Notes
 - Domain modules keep their dedicated FastMCP instances for backwards
   compatibility. The unified server (`housecallpro_server.py`) imports these
