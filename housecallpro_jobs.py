@@ -120,16 +120,17 @@ def check_time_range(start: str, end: str | None) -> None:
 
 def _same_time(expected: str, actual: Any, local: Any, *, actual_is_utc: bool = False) -> bool:
     expected_at = datetime.fromisoformat(expected.replace("Z", "+00:00"))
-    stored = local or actual
+    use_local = isinstance(local, str) and bool(local) and (expected_at.tzinfo is None or not actual)
+    stored = local if use_local else actual
     if not isinstance(stored, str):
         return False
     try:
         saved_at = datetime.fromisoformat(stored.replace("Z", "+00:00"))
     except ValueError:
         return False
-    if not local and actual_is_utc and saved_at.tzinfo is None:
+    if not use_local and actual_is_utc and saved_at.tzinfo is None:
         saved_at = saved_at.replace(tzinfo=timezone.utc)
-    if local and expected_at.tzinfo is None:
+    if use_local and expected_at.tzinfo is None:
         saved_at = saved_at.replace(tzinfo=None)
     return expected_at == saved_at
 
@@ -176,16 +177,30 @@ def _object_id(record: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _job_creation_issue(job, customer_id, address_id, start, end, employee_ids, notes):
+def _arrival_window_matches(requested: int | None, saved: Any) -> bool:
+    return requested is None or (type(saved) in (int, float) and saved == requested)
+
+
+def _job_schedule_issue(schedule, start, end, arrival_window):
+    if not isinstance(schedule, dict) or any(
+        value is not None and not _same_time(
+            value, schedule.get(field), schedule.get(f"{field}_local"), actual_is_utc=True
+        )
+        for field, value in (("scheduled_start", start), ("scheduled_end", end))
+    ):
+        return "the requested schedule"
+    if not _arrival_window_matches(arrival_window, schedule.get("arrival_window")):
+        return "the requested arrival window"
+    return None
+
+
+def _job_creation_issue(job, customer_id, address_id, start, end, employee_ids, notes, arrival_window):
     if _object_id(job.get("customer")) != customer_id or _object_id(job.get("address")) != address_id:
         return "the requested customer and service address"
     if start:
-        schedule = job.get("schedule") or {}
-        if not isinstance(schedule, dict) or not all(
-            _same_time(value, schedule.get(field), schedule.get(f"{field}_local"), actual_is_utc=True)
-            for field, value in (("scheduled_start", start), ("scheduled_end", end))
-        ):
-            return "the requested schedule"
+        schedule_issue = _job_schedule_issue(job.get("schedule"), start, end, arrival_window)
+        if schedule_issue:
+            return schedule_issue
     if employee_ids and not set(employee_ids).issubset(
         {_object_id(employee) for employee in job.get("assigned_employees") or []}
     ):
@@ -359,7 +374,7 @@ async def create_job(
         scheduled_end: ISO 8601 end time. Required when scheduled_start is supplied.
         employee_ids: List of employee IDs to assign to the job
         notes: Job note for the requested work. Housecall Pro controls visibility.
-        arrival_window: Arrival window length in minutes when scheduling the job
+        arrival_window: Explicit arrival window in minutes. This is separate from job duration. Omit to use Housecall Pro's scheduling behavior.
         work_status: Legacy input. Omit it to let Housecall Pro derive the status.
         operation_id: Stable host-supplied ID for this action when managed writes are enabled
     """
@@ -409,7 +424,9 @@ async def create_job(
         raise ToolError("Job creation outcome unknown. Housecall Pro returned no job ID. Reconcile before retrying.")
 
     def issue(record):
-        return _job_creation_issue(record, customer_id, address_id, scheduled_start, scheduled_end, employee_ids, notes)
+        return _job_creation_issue(
+            record, customer_id, address_id, scheduled_start, scheduled_end, employee_ids, notes, arrival_window
+        )
 
     unverified = issue(result)
     if not unverified:
@@ -623,7 +640,7 @@ async def update_job_schedule(
         scheduled_start: Scheduled start time (ISO 8601)
         scheduled_end: Scheduled end time (ISO 8601)
         employee_ids: Employee IDs to assign. Omit to leave assignment to Housecall Pro.
-        arrival_window_in_minutes: Arrival window length in minutes
+        arrival_window_in_minutes: Explicit arrival window in minutes. This is separate from job duration. Omit to use Housecall Pro's scheduling behavior.
         notify: Ask Housecall Pro to notify the customer
         notify_pro: Ask Housecall Pro to notify the employee
         operation_id: Stable host-supplied ID for this action when managed writes are enabled
@@ -662,11 +679,33 @@ async def update_job_schedule(
         "PUT", f"/jobs/{job_id}/schedule", action=f"Schedule update for job {job_id}",
         json_data=data, operation_id=operation_id, capability="jobs.update_job_schedule", target_id=job_id,
     )
-    if not isinstance(result, dict) or not _same_time(
-        scheduled_start, result.get("start_time"), None
-    ) or (scheduled_end is not None and not _same_time(scheduled_end, result.get("end_time"), None)):
-        raise ToolError(f"Housecall Pro did not confirm the requested schedule for job {job_id}. Read the job before retrying.")
-    return json.dumps(result, indent=2)
+    if (
+        isinstance(result, dict)
+        and _same_time(scheduled_start, result.get("start_time"), None)
+        and (scheduled_end is None or _same_time(scheduled_end, result.get("end_time"), None))
+        and _arrival_window_matches(arrival_window_in_minutes, result.get("arrival_window_minutes"))
+    ):
+        return json.dumps(result, indent=2)
+
+    try:
+        saved = await _intake_request("GET", f"/jobs/{job_id}", action="Updated job schedule lookup")
+    except ToolError as exc:
+        raise ToolError(f"Could not verify the saved schedule for job {job_id}. Read the job before retrying.") from exc
+    if _object_id(saved) != job_id:
+        raise ToolError(f"The schedule read-back did not confirm job {job_id}. Read the job before retrying.")
+
+    saved_schedule = saved.get("schedule")
+    issue = _job_schedule_issue(saved_schedule, scheduled_start, scheduled_end, arrival_window_in_minutes)
+    if issue:
+        raise ToolError(f"Housecall Pro did not confirm {issue} for job {job_id}. Read the job before retrying.")
+    confirmed = {
+        "start_time": scheduled_start,
+        "end_time": scheduled_end or saved_schedule.get("scheduled_end"),
+        "arrival_window_minutes": saved_schedule.get("arrival_window"),
+        "assigned_employees": saved.get("assigned_employees"),
+        "appointments": saved.get("appointments", saved_schedule.get("appointments")),
+    }
+    return json.dumps({key: value for key, value in confirmed.items() if value is not None}, indent=2)
 
 
 @mcp.tool()

@@ -78,6 +78,7 @@ class JobIntakeTest(unittest.TestCase):
             (200, {**JOB, "schedule": {
                 "scheduled_start": "2026-12-21T16:00:00",
                 "scheduled_end": "2026-12-21T16:30:00",
+                "arrival_window": 15,
             }, "assigned_employees": [{"id": "emp_test"}],
              "notes": [{"id": "nte_test", "content": "Test scope"}]}),
         ]
@@ -167,6 +168,48 @@ class JobIntakeTest(unittest.TestCase):
         })
         self.assert_tool_error(result, "cannot select note visibility")
         self.assertEqual(len(self.requests), 3)
+
+    def test_inconclusive_schedule_response_reads_the_saved_job_without_repeating_the_write(self):
+        for requested_window, expected_error in ((None, False), (240, False), (30, True)):
+            with self.subTest(requested_window=requested_window):
+                self.requests.clear()
+                self.replies = [
+                    (200, {**JOB, "schedule": {"appointments": []}}),
+                    (200, {"start_time": START_UTC}),
+                    (200, {**JOB, "schedule": {
+                        "scheduled_start": "2026-12-21T16:00:00",
+                        "scheduled_end": "2026-12-21T16:30:00",
+                        "scheduled_start_local": "2026-12-21T11:00:00",
+                        "scheduled_end_local": "2026-12-21T11:30:00",
+                        "arrival_window": 240,
+                    }}),
+                ]
+                arguments = {"job_id": "job_test", "scheduled_start": START, "scheduled_end": END}
+                if requested_window is not None:
+                    arguments["arrival_window_in_minutes"] = requested_window
+                result = self.call("jobs.update_job_schedule", arguments)
+                if expected_error:
+                    self.assert_tool_error(result, "did not confirm the requested arrival window")
+                else:
+                    self.assertFalse(result.get("isError", False), result)
+                    self.assertEqual(json.loads(result["content"][0]["text"]), {
+                        "start_time": START, "end_time": END, "arrival_window_minutes": 240,
+                    })
+                self.assertEqual([r.method for r in self.requests], ["GET", "PUT", "GET"])
+                self.assertEqual(
+                    json.loads(self.requests[1].content).get("arrival_window_in_minutes"), requested_window
+                )
+
+    def test_create_flags_an_unconfirmed_explicit_arrival_window(self):
+        saved = {**JOB, "schedule": {
+            "scheduled_start": START_UTC, "scheduled_end": END_UTC, "arrival_window": 240,
+        }}
+        self.replies = [(200, {"id": "adr_test", "type": "service"}), (201, saved), (200, saved)]
+        result = self.call("jobs.create_job", {
+            **JOB_ARGS, "scheduled_start": START, "scheduled_end": END, "arrival_window": 30,
+        })
+        self.assert_tool_error(result, "Job job_test was created. Housecall Pro did not confirm the requested arrival window")
+        self.assertEqual([r.method for r in self.requests], ["GET", "POST", "GET"])
 
     def test_multi_appointment_uses_job_scoped_route(self):
         self.replies = [(200, {**JOB, "schedule": {"appointments": [
