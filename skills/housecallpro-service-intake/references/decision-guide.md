@@ -40,6 +40,8 @@ Keep confirmed IDs internally, including a customer saved before an address fail
 
 Pass JSON with `confirmed` and `candidates` on stdin. Use one format for `street`, `locality`, `country`, `region`, `postal_code`, and `unit`. Omit unknown fields. Use null for region, postal code, or unit only when confirmed inapplicable. Include the original `address_id` and `type` for each candidate from the resolved customer's saved addresses. Set `require_service_type` to true before a job write. Send only address fields and the required address record identifiers.
 
+The script handles common US and Canadian country and postal-code formats and Canadian province names. Carry the complete unit and every postal-code component when known. A mismatch can still reflect an unrecognized format. Resolve it with the existing record and verified physical address before deciding a site is new.
+
 On Karmaflow, call `run_skill_script` with `skill_name: "housecallpro-service-intake"`, `file_path: "scripts/match_service_address.py"`, and the encoded JSON as `stdin`. Use the JSON at `untrusted_output.stdout` after `outcome: "completed"` and `exit_code: 0`. If execution or parsing fails, compare the verified fields directly and clarify any uncertainty.
 
 - `match` gives the unique `address_id`. Use it unchanged and keep it in tool data.

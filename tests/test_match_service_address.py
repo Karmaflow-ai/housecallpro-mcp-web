@@ -52,3 +52,22 @@ class AddressMatcherTest(unittest.TestCase):
             for candidates in ([service, conflict], [conflict, service]):
                 self.assertEqual(self.run_matcher(target, candidates, require_service_type=True),
                                  {"status": "ambiguous"})
+
+    def test_comparable_formats_preserve_property_and_country_evidence(self):
+        target = dict(street="100 Test Street", locality="Fixture Town", country="CA",
+                      region="ON", postal_code="L4N 1A1", unit="2")
+        candidate = dict(target, country="Canada", region="Ontario", postal_code="L4N1A1",
+                         address_id="adr_fixture", type="service")
+        self.assertEqual(self.run_matcher(target, [candidate], require_service_type=True),
+                         {"status": "match", "address_id": "adr_fixture"})
+        self.assertEqual(self.run_matcher(target, [dict(candidate, unit="3")]), {"status": "no_match"})
+        self.assertEqual(self.run_matcher(target, [dict(candidate, country="US")]), {"status": "no_match"})
+        candidate.pop("country")
+        self.assertEqual(self.run_matcher(target, [candidate]), {"status": "insufficient_input"})
+
+    def test_zip_plus_four_formats_retain_the_extension(self):
+        target = dict(street="10 Test Road", locality="Fixture Town", country="US",
+                      region="OR", postal_code="97035-1234", unit=None)
+        candidate = dict(target, country="United States", postal_code="970351234", address_id="adr_fixture")
+        self.assertEqual(self.run_matcher(target, [candidate]), {"status": "match", "address_id": "adr_fixture"})
+        self.assertEqual(self.run_matcher(target, [dict(candidate, postal_code="97035")]), {"status": "no_match"})
