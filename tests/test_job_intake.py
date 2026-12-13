@@ -175,17 +175,24 @@ class JobIntakeTest(unittest.TestCase):
 
     def test_estimate_option_reads_preserve_line_items_and_pagination(self):
         name = "estimates.get_estimate_option_line_items"
-        args = {"estimate_id": "csr_test", "option_id": "est_test", "page": 2, "page_size": 5}
-        saved = {"page": 2, "page_size": 5, "total_pages": 2, "total_items": 6,
-                 "line_items": [{"id": "li_test", "kind": "labor", "quantity": 1, "unit_price": 17400}]}
-        self.replies = [(200, saved)]
-        result = self.call(name, args)
-        self.assertFalse(result.get("isError"), result)
-        self.assertEqual(json.loads(result["content"][0]["text"]), saved)
-        request = self.requests[-1]
-        self.assertEqual((request.method, request.url.path), ("GET", "/estimates/csr_test/options/est_test/line_items"))
-        self.assertEqual(dict(request.url.params), {"page": "2", "page_size": "5"})
-        self.assertEqual(request.headers["Authorization"], "Token test-tenant-a")
+        args = {"estimate_id": "csr_test", "option_id": "est_test", "page_size": 3}
+        priced_rows = [
+            {"kind": "labor", "quantity": 2, "unit_price": 12000, "amount": 24000},
+            {"kind": "materials", "quantity": 3, "unit_price": 2500, "amount": 7500},
+            {"kind": "fixed discount", "quantity": 1, "unit_price": -1500, "amount": -1500},
+        ]
+        tax_rows = [{"name": "Sales tax", "kind": "tax", "quantity": 1, "amount": 3900}]
+        for page, rows in enumerate((priced_rows, tax_rows), start=1):
+            with self.subTest(page=page):
+                saved = {"page": page, "page_size": 3, "total_pages": 2, "total_items": 4, "line_items": rows}
+                self.replies = [(200, saved)]
+                result = self.call(name, {**args, "page": page})
+                self.assertFalse(result.get("isError"), result)
+                self.assertEqual(json.loads(result["content"][0]["text"]), saved)
+                request = self.requests[-1]
+                self.assertEqual((request.method, request.url.path), ("GET", "/estimates/csr_test/options/est_test/line_items"))
+                self.assertEqual(dict(request.url.params), {"page": str(page), "page_size": "3"})
+                self.assertEqual(request.headers["Authorization"], "Token test-tenant-a")
 
     def test_estimate_option_empty_items_are_distinct_from_unverified_items(self):
         name = "estimates.get_estimate_option_line_items"
@@ -194,6 +201,12 @@ class JobIntakeTest(unittest.TestCase):
         result = self.call(name, args)
         self.assertFalse(result.get("isError"), result)
         self.assertEqual(json.loads(result["content"][0]["text"])["line_items"], [])
+
+        tax_only = {"line_items": [{"kind": "tax", "quantity": 1, "unit_price": 0, "amount": 0}], "total_items": 1}
+        self.replies = [(200, tax_only)]
+        result = self.call(name, args)
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(json.loads(result["content"][0]["text"]), tax_only)
 
         self.replies = [(200, {"total_items": 0})]
         self.assert_tool_error(self.call(name, args), "did not return a line item list")

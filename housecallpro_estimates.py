@@ -120,6 +120,9 @@ async def get_estimate_option_line_items(
 ) -> str:
     """List saved line items for one estimate option with Housecall Pro pagination.
 
+    Housecall Pro can return tax and discount rows alongside service and material
+    rows. Use each row's kind to interpret it. Pagination counts all returned rows.
+
     Args:
         estimate_id: Estimate API ID from Housecall Pro estimate lookup.
         option_id: Saved option ID from that estimate's options.
